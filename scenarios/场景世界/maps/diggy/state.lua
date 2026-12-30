@@ -64,11 +64,14 @@ function State.new(run, seed)
     lava = { pools = {}, next_id = 0, last_pump_scan = 0 },
     demolishers = { entries = {}, next_id = 0, last_awaken = {}, last_guidance = -1 },
     noise = { last_scan = 0, by_surface = {} },
-    victory = { last = {}, achieved = false },
+    victory = { last = {}, achieved = false, ready = false, anomalies = 0, last_tick = -1 },
     saved_settings = { surfaces = {} },
   }
   for _, name in ipairs(Rules.PLANET_ORDER) do
     state.surfaces[name] = new_surface(name)
+  end
+  for _, entry in ipairs(Rules.VICTORY.ITEMS) do
+    state.victory.last[entry.pack] = 0
   end
   run.diggy = state
   return state
@@ -151,6 +154,15 @@ function State.rebind(state)
   state.demolishers.next_id = state.demolishers.next_id or 0
   state.demolishers.last_awaken = state.demolishers.last_awaken or {}
   state.demolishers.last_guidance = state.demolishers.last_guidance or -1
+  state.victory = state.victory or { last = {}, achieved = false }
+  state.victory.last = state.victory.last or {}
+  state.victory.achieved = state.victory.achieved == true
+  state.victory.ready = state.victory.ready == true
+  state.victory.anomalies = state.victory.anomalies or 0
+  state.victory.last_tick = state.victory.last_tick or -1
+  for _, entry in ipairs(Rules.VICTORY.ITEMS) do
+    state.victory.last[entry.pack] = state.victory.last[entry.pack] or 0
+  end
   state.noise = state.noise or {}
   state.noise.by_surface = state.noise.by_surface or {}
   state.noise.last_scan = state.noise.last_scan or 0
@@ -299,6 +311,14 @@ function State.assert_valid(state)
   for i, job in ipairs(state.jobs.room_collapses) do
     assert(job.run_id == state.run_id and type(job.room_id) == "number" and type(job.due) == "number",
       "Diggy 房间塌方任务错误:" .. i)
+  end
+  assert(type(state.victory) == "table" and type(state.victory.last) == "table"
+    and type(state.victory.achieved) == "boolean" and type(state.victory.ready) == "boolean"
+    and type(state.victory.anomalies) == "number" and type(state.victory.last_tick) == "number",
+    "Diggy 消耗通关状态错误")
+  for _, entry in ipairs(Rules.VICTORY.ITEMS) do
+    assert(type(state.victory.last[entry.pack]) == "number" and state.victory.last[entry.pack] >= 0,
+      "Diggy 科技包快照错误：" .. entry.pack)
   end
   return true
 end

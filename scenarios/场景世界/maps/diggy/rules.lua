@@ -211,6 +211,21 @@ Rules.THREATS = {
   MODULE_SPEED = { ["speed-module"] = 0.2, ["speed-module-2"] = 0.35, ["speed-module-3"] = 0.5 },
 }
 
+-- §2.10 实际科技包消耗目标；所有七项同时达到才通关。
+Rules.VICTORY = {
+  SAMPLE_INTERVAL = 60,
+  TARGET = 2000,
+  ITEMS = {
+    { pack = "automation-science-pack", label = "红瓶" },
+    { pack = "logistic-science-pack", label = "绿瓶" },
+    { pack = "chemical-science-pack", label = "蓝瓶" },
+    { pack = "metallurgic-science-pack", label = "冶金瓶" },
+    { pack = "electromagnetic-science-pack", label = "电磁瓶" },
+    { pack = "agricultural-science-pack", label = "农业瓶" },
+    { pack = "cryogenic-science-pack", label = "低温瓶" },
+  },
+}
+
 -- §2.8 Vulcanus 有限熔岩池。每圈新增 8～12 格，停止后 10 分钟冷却恢复。
 Rules.LAVA = {
   POOL_MIN_DEPTH = 30,

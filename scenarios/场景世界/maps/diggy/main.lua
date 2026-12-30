@@ -10,6 +10,7 @@ local Caverns = require("maps.diggy.caverns")
 local Threats = require("maps.diggy.threats")
 local Lava = require("maps.diggy.lava")
 local Demolishers = require("maps.diggy.demolishers")
+local Victory = require("maps.diggy.victory")
 
 Frontier.add_first_open_hook(Caverns.on_first_open)
 Frontier.add_first_open_hook(Threats.on_first_open)
@@ -63,7 +64,8 @@ function Main.leave()
   Caverns.leave(state)
   Lava.leave(state)
   Demolishers.leave(state)
-  -- 后续 focus/demolisher UI 在这里清渲染与本地缓存；清图仍归框架。
+  Victory.leave(state)
+  -- 清图仍归框架；各模块只清理渲染与本地任务。
 end
 
 function Main.ensure_loaded()
@@ -88,7 +90,7 @@ Event.on_nth_tick(1, function()
   Threats.process()
   Lava.process(state)
   Demolishers.process(state)
-  -- 后续挂点：focus/victory。
+  -- 消耗通关采样由 Victory 的 60 tick 事件独立执行；focus 已取消。
 end)
 
 Event.on_load(function()

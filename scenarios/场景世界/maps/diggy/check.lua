@@ -15,6 +15,13 @@ local Threats = require("maps.diggy.threats")
 local Lava = require("maps.diggy.lava")
 local Demolishers = require("maps.diggy.demolishers")
 local Safety = require("nuclear_safety")
+local Victory = require("maps.diggy.victory")
+local Milestones = require("milestones")
+local LB = require("leaderboard")
+local Panels = require("ui.panels")
+local Panel = require("ui.components.panel")
+local Topbar = require("ui.topbar")
+local UI = require("maps.diggy.ui")
 
 local stage = 0
 local run_before = 0
@@ -24,6 +31,7 @@ local initial_freeze = {}
 local drill_probe = nil
 local stress_probe = nil
 local e_probe = nil
+local victory_probe = nil
 local move_in_seen = false
 
 local function observe_move_in(event)
@@ -55,6 +63,18 @@ local function logf(text)
 end
 
 local function depth(x, y) return math.sqrt(x * x + y * y) end
+
+local function top_group(player)
+  return player.gui.top.sf_hud.sf_top_bar.sf_top_main.sf_top_group
+end
+
+local function send_gui_click(player, element)
+  local ev = defines.events.on_gui_click
+  script.get_event_handler(ev) {
+    name = ev, tick = game.tick, player_index = player.index,
+    element = element, button = defines.mouse_button_type.left,
+  }
+end
 
 local function wait_or_fail()
   if game.tick - stage_tick > 3600 then error("Diggy 重置超时 stage=" .. tostring(stage), 0) end
@@ -1158,6 +1178,180 @@ local function check_vulcanus_features(player)
   logf("撼地虫最小空间与窄通道拒绝/256 格且宽 12 唤醒/5 秒预警/固定 3×3 home/speaker 引导换目标与巡逻/死亡单次奖励清理通过")
 end
 
+local function check_victory_and_ui(player)
+  local state = assert(State.active(false))
+  local items = Rules.VICTORY.ITEMS
+  assert(#items == 7 and Rules.VICTORY.TARGET == 2000, "消耗通关目标常量不是七类各 2000")
+  local expected = {
+    "automation-science-pack", "logistic-science-pack", "chemical-science-pack",
+    "metallurgic-science-pack", "electromagnetic-science-pack",
+    "agricultural-science-pack", "cryogenic-science-pack",
+  }
+  local lookup = {}
+  for i, entry in ipairs(items) do
+    assert(entry.pack == expected[i], "科技包顺序/名称错误：" .. tostring(entry.pack))
+    lookup[entry.pack] = true
+  end
+  local full = {}
+  for _, pack in ipairs(expected) do full[pack] = 2000 end
+  local eval = Victory.evaluate(full)
+  assert(eval.ready and eval.total == 14000 and eval.total_target == 14000 and #eval.rows == 7, "七项达标评估错误")
+  for _, row in ipairs(eval.rows) do
+    local missing = {}
+    for pack, value in pairs(full) do missing[pack] = value end
+    missing[row.pack] = 1999
+    local partial = Victory.evaluate(missing)
+    assert(not partial.ready and #partial.missing == 1 and partial.missing[1] == row.pack
+      and partial.total == 13999, "缺一项仍被误判通关：" .. row.pack)
+  end
+  local over = {}
+  for pack in pairs(full) do over[pack] = 5000 end
+  assert(Victory.evaluate(over).total == 14000, "单项超目标未按 2000 封顶合计")
+
+  -- 构造快照：局部进度 -> 异常下降不累加 -> 七项齐全自动记榜一次。
+  local partial_values = { ["automation-science-pack"] = 2000, ["logistic-science-pack"] = 1500 }
+  local partial_eval = Victory.apply_snapshot(state, partial_values, game.tick)
+  assert(not partial_eval.ready and partial_eval.total == 3500, "局部快照合计错误")
+  local anomaly_before = state.victory.anomalies
+  local lowered = { ["automation-science-pack"] = 1000, ["logistic-science-pack"] = 1500 }
+  Victory.apply_snapshot(state, lowered, game.tick + 1)
+  assert(state.victory.anomalies == anomaly_before + 1 and state.victory.last["automation-science-pack"] == 1000,
+    "快照倒退未记异常或错误累加")
+  assert(state.victory.last_anomaly and state.victory.last_anomaly.previous == 2000
+    and state.victory.last_anomaly.current == 1000, "异常快照明细错误")
+  Victory.apply_snapshot(state, partial_values, game.tick + 2)
+
+  -- UI：顶栏按钮、面板、只读刷新与 draw_map。
+  local map = Maps.by_id.diggy
+  assert(type(map.ui.draw_map) == "function" and Panels.has_screen("diggy_status"), "Diggy UI 入口未注册")
+  assert(map.ui.screens.diggy_status == UI, "diggy_status 未由 ui_loader 解析")
+  assert(Panels.has_screen("income"), "Diggy 不应覆盖公共收益面板")
+  Topbar.update_displays(player)
+  local button = assert(Topbar.button(top_group(player), "diggy_status"), "Diggy 顶栏按钮缺失")
+  assert(button.caption == "3500/14000", "顶栏进度 caption 错误：" .. tostring(button.caption))
+  assert(button.tooltip:find("3500 / 14000", 1, true), "顶栏 tooltip 未显示消耗进度")
+
+  Panels.open(player, "scene")
+  local scene_parts = Panel.parts(Panel.get(player))
+  assert(scene_parts.content.sf_map_diggy_planets and scene_parts.content.sf_map_diggy_support
+    and scene_parts.content.sf_map_diggy_vulcanus and scene_parts.content.sf_map_diggy_victory
+    and scene_parts.content.sf_map_diggy_economy, "draw_map 分段介绍缺失")
+  local victory_group = scene_parts.content.sf_map_diggy_victory
+  local map_text = victory_group.children[2].caption
+  assert(map_text:find("14000", 1, true) and map_text:find("44 级", 1, true)
+    and map_text:find("222 级", 1, true), "draw_map 未说明七项 14000 且不同于 44/222")
+  assert(not map_text:find("5 小时", 1, true) and not map_text:find("主发展星球", 1, true),
+    "draw_map 不应宣传已取消的 5h 主星选择")
+  Panels.close(player)
+
+  send_gui_click(player, button)
+  assert(Panels.get_open_panel(player) == "diggy_status", "未打开 Diggy 专属面板")
+  local frame = assert(Panel.get(player))
+  assert(frame.sf_panel_header.children[1].caption == UI.title, "面板标题错误")
+  local parts = Panel.parts(frame)
+  assert(parts.content.sf_diggy_pack_1_row.sf_diggy_pack_1.caption == "2000 / 2000", "红瓶进度错误")
+  assert(parts.content.sf_diggy_pack_2_row.sf_diggy_pack_2.caption == "1500 / 2000", "绿瓶进度错误")
+  assert(parts.content.sf_diggy_pack_3_row.sf_diggy_pack_3.caption == "0 / 2000", "蓝瓶进度错误")
+  assert(parts.content.sf_diggy_total_row.sf_diggy_total.caption == "3500 / 14000", "面板合计错误")
+  assert(parts.content.sf_diggy_status_row.sf_diggy_status.caption == "未通关", "面板通关状态错误")
+  assert(parts.content.sf_diggy_anomaly_row.sf_diggy_anomaly.caption == "1", "面板异常计数错误")
+  assert(parts.content.sf_diggy_sampling_row.sf_diggy_sampling.caption:find("tick", 1, true), "面板采样状态错误")
+  assert(frame.sf_panel_header.sf_panel_close == nil, "面板不应添加右上角关闭按钮")
+  assert(#parts.action.children == 0 and parts.action.visible == false, "空白 action 区未隐藏")
+  local before_refresh = serpent.line(state.victory)
+  Panels.refresh(player, true)
+  assert(serpent.line(state.victory) == before_refresh, "面板刷新不应采样或结算")
+  Panels.close(player)
+
+  -- 七项全部达标：临时让本局满足 10h 入榜门槛，断言 Milestones.achieve 仅调用一次且产生记录。
+  local old_start = storage.run.start_tick
+  storage.run.start_tick = game.tick - Config.leaderboard.min_ticks.victory - 10
+  local records_before = #LB.get_records("diggy", "victory")
+  local original_achieve = Milestones.achieve
+  local achieve_calls = 0
+  Milestones.achieve = function(...)
+    achieve_calls = achieve_calls + 1
+    return original_achieve(...)
+  end
+  local saved_reset = storage.reset
+  storage.reset = { state = "running", phase = "wipe", preset_id = "diggy" }
+  Victory.apply_snapshot(state, full, game.tick)
+  assert(achieve_calls == 0 and not state.victory.achieved
+    and #LB.get_records("diggy", "victory") == records_before, "Stats 静音/重置中错误触发通关")
+  storage.reset = saved_reset
+  local full_eval = Victory.apply_snapshot(state, full, game.tick)
+  assert(full_eval.ready and achieve_calls == 1, "七项达标未恰好调用一次 Milestones.achieve")
+  assert(state.victory.achieved and storage.milestones.victory == true, "通关状态未写入本局/里程碑")
+  local records = LB.get_records("diggy", "victory")
+  assert(#records == records_before + 1, "达标未产生通关榜单记录")
+  local latest = records[#records]
+  assert(latest.run_id == storage.run.id and latest.ticks >= Config.leaderboard.min_ticks.victory,
+    "通关记录周目/用时错误")
+  Victory.apply_snapshot(state, full, game.tick + 1)
+  assert(achieve_calls == 1 and #LB.get_records("diggy", "victory") == #records,
+    "重复检测重复调用 achieve 或写入榜单")
+  Milestones.achieve = original_achieve
+  storage.run.start_tick = old_start
+
+  Topbar.update_displays(player)
+  assert(button.caption == "14000/14000" and button.tooltip:find("已通关", 1, true), "通关后顶栏未更新")
+  send_gui_click(player, button)
+  assert(Panels.get_open_panel(player) == "diggy_status", "通关后无法重开 Diggy 面板")
+  Panels.refresh(player, true)
+  local full_parts = Panel.parts(Panel.get(player))
+  assert(full_parts.content.sf_diggy_total_row.sf_diggy_total.caption == "14000 / 14000"
+    and full_parts.content.sf_diggy_status_row.sf_diggy_status.caption == "已通关", "通关后面板进度错误")
+  Panels.close(player)
+
+  -- 真实实验室：在临时表面消耗红瓶并确认 output_count 与跨表面收集器能读到真实消耗。
+  local force = player.force
+  local probe_surface = game.create_surface("diggy_victory_probe", { seed = 101 })
+  probe_surface.request_to_generate_chunks({ 0, 0 }, 1)
+  probe_surface.force_generate_chunk_requests()
+  assert(probe_surface.create_entity { name = "electric-energy-interface", position = { 0, 0 }, force = force },
+    "实验室供电源创建失败")
+  assert(probe_surface.create_entity { name = "substation", position = { 4, 0 }, force = force },
+    "实验室变电站创建失败")
+  local lab = assert(probe_surface.create_entity { name = "lab", position = { 7, 0 }, force = force },
+    "真实实验室创建失败")
+  local inventory = lab.get_inventory(defines.inventory.lab_input)
+  assert(inventory.insert { name = "automation-science-pack", count = 20 } == 20, "实验室红瓶插入失败")
+  force.get_item_production_statistics(probe_surface).clear()
+  force.cancel_current_research()
+  force.technologies["automation-science-pack"].researched = true
+  local automation = force.technologies["automation"]
+  automation.enabled = true
+  automation.researched = false
+  assert(force.add_research("automation"), "无法启动真实自动化科技研究")
+  victory_probe = {
+    surface = probe_surface, lab = lab, inventory = inventory,
+    stats = force.get_item_production_statistics(probe_surface), checked = false,
+  }
+  State.assert_valid(state)
+  logf("七项缺一不可、快照异常、UI 按钮/面板/draw_map、七项满额仅一次记榜并通过 10h 榜单记录通过")
+end
+
+local function check_victory_probe()
+  if not victory_probe or victory_probe.checked then return true end
+  local count = victory_probe.stats.get_output_count("automation-science-pack")
+  if count <= 0 then return false end
+  assert(count >= 1 and victory_probe.inventory.get_item_count("automation-science-pack") < 20,
+    "真实实验室未实际消耗红瓶")
+  local values = Victory.collect_values()
+  assert((values["automation-science-pack"] or 0) >= count and count >= 1,
+    "Victory.collect_values 未汇总真实表面 output_count")
+  local eval = Victory.sample()
+  local state = assert(State.active(false))
+  assert(eval and state.victory.last["automation-science-pack"] >= count and state.victory.last_tick == game.tick,
+    "生产 Victory.sample 未写回真实引擎消耗快照")
+  victory_probe.checked = true
+  logf("真实实验室消耗红瓶 output=" .. count .. "，Victory.sample/collect_values 跨表面写回通过")
+  pcall(function() victory_probe.surface.force_generate_chunk_requests() end)
+  game.delete_surface(victory_probe.surface)
+  pcall(function() game.forces.player.cancel_current_research() end)
+  return true
+end
+
 local function run_diggy_checks(player)
   check_caves_and_markets()
   check_idempotent_load_and_resources()
@@ -1169,6 +1363,7 @@ local function run_diggy_checks(player)
   check_infinite_resources()
   e_probe = check_caverns_and_threats(player)
   check_vulcanus_features(player)
+  check_victory_and_ui(player)
   stress_probe = check_stress_actual(player)
   logf("storage 可序列化检查通过（M3 房间/刷怪/噪音与应力异步用例随后复核）")
 end
@@ -1197,6 +1392,12 @@ local function check_new_run()
     assert(job.run_id == state.run_id, "同图重开残留旧周目应力任务")
   end
   assert(state.jobs.respawns == nil and state.jobs.respawns_index == nil, "无限矿旧延迟队列残留")
+  assert(not state.victory.achieved and not state.victory.ready and state.victory.anomalies == 0,
+    "同图重开未清理 Diggy 通关快照状态")
+  for _, entry in ipairs(Rules.VICTORY.ITEMS) do
+    assert(state.victory.last[entry.pack] == 0, "同图重开未清零科技包快照：" .. entry.pack)
+  end
+  assert(#LB.get_records("diggy", "victory") >= 1, "同图重开误删历史通关榜单")
   assert(state.surfaces.nauvis.stats.first_opens == 0 and not State.is_opened(state.surfaces.nauvis, probed_x, probed_y),
     "同图重开残留 opened/统计")
   check_caves_and_markets()
@@ -1263,6 +1464,7 @@ Event.on_nth_tick(1, function()
     elseif stage == "stress_wait" then
       assert(drill_probe and drill_probe.drill.valid, "等待塌方期间无限矿采矿机消失")
       drill_probe.drill.energy = 1000000000
+      check_victory_probe()
       if stress_probe.reactor.valid and Stress.get_collapse_job(
           assert(State.active(false)), "nauvis", stress_probe.tx, stress_probe.ty) then
         stress_probe.reactor.temperature = 1000
@@ -1283,6 +1485,7 @@ Event.on_nth_tick(1, function()
         assert(drill_probe.refilled and drill.valid and ore.valid, "无限矿/采矿机未继续存在")
         assert(drill.status == 1 and drill.mining_target == ore, "回填后在位采矿机未继续工作或丢失 target")
         assert(ore.amount < Rules.INFINITE_AMOUNT and ore.amount > 0, "回填后采矿机未实际消耗矿量")
+        assert(victory_probe and victory_probe.checked, "真实实验室消耗测试未完成")
         assert_serializable(storage.run.diggy, "storage.run.diggy")
         logf("回填后采矿机继续工作：status=" .. drill.status .. " target=" .. drill.mining_target.name
           .. " amount=" .. ore.amount)

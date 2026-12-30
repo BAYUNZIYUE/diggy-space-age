@@ -1,5 +1,6 @@
 -- 地图 3：Diggy 地心掘进。静态入口不包含局内状态。
 local Main = require("maps.diggy.main")
+local UI = require("maps.diggy.ui")
 
 return {
   id = "diggy",
@@ -41,4 +42,18 @@ return {
   on_leave = Main.leave,
   ensure_loaded = Main.ensure_loaded,
   tests = { diggy_check = "maps.diggy.check" },
+  ui = {
+    draw_map = UI.draw_map,
+    top_buttons = {
+      {
+        id = "diggy_status",
+        caption = "0/14000",
+        icon = "utility/side_menu_map_icon",
+        tooltip = "Diggy 七类科技包实际消耗进度",
+        insert_before = "leaderboard",
+        update = UI.update_button,
+      },
+    },
+    screens = { diggy_status = "maps.diggy.ui" },
+  },
 }
