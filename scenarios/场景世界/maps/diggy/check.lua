@@ -10,6 +10,8 @@ local Generator = require("maps.diggy.generator")
 local Frontier = require("maps.diggy.frontier")
 local Resources = require("maps.diggy.resources")
 local Stress = require("maps.diggy.stress")
+local Caverns = require("maps.diggy.caverns")
+local Threats = require("maps.diggy.threats")
 
 local stage = 0
 local run_before = 0
@@ -18,10 +20,38 @@ local probed_x, probed_y = 0, 0
 local initial_freeze = {}
 local drill_probe = nil
 local stress_probe = nil
+local e_probe = nil
+local move_in_seen = false
+
+local function observe_move_in(event)
+  local reset = storage.reset
+  if not reset or reset.state ~= "running" or reset.phase ~= "move_in" or reset.preset_id ~= "diggy" then return end
+  local map = Maps.by_id.diggy
+  assert(map.spawn.allowed(0.5, 0.5), "重置 move_in 期间 Diggy spawn.allowed(0.5,0.5) 不为 true")
+  local player = game.get_player(event.player_index)
+  local character = player and player.character
+  if character and character.valid and character.surface.name == "nauvis" then
+    local pos = character.position
+    assert(map.spawn.allowed(pos.x, pos.y), "重置 move_in 玩家落点未通过 spawn.allowed")
+    assert(game.surfaces.nauvis.get_tile(math.floor(pos.x), math.floor(pos.y)).name ~= "water", "重置落点在水面")
+    assert((pos.x - 0.5) ^ 2 + (pos.y - 4.5) ^ 2 > 4, "重置落点与市场重叠")
+  end
+  move_in_seen = true
+end
+Event.add(defines.events.on_player_changed_surface, observe_move_in)
+if defines.events.on_player_teleported then Event.add(defines.events.on_player_teleported, observe_move_in) end
+Event.add(defines.events.on_tick, function()
+  local reset = storage.reset
+  if not reset or reset.state ~= "running" or reset.phase ~= "move_in" or reset.preset_id ~= "diggy" then return end
+  assert(Maps.by_id.diggy.spawn.allowed(0.5, 0.5), "move_in tick 期间 Diggy spawn.allowed(0.5,0.5) 不为 true")
+  move_in_seen = true
+end)
 
 local function logf(text)
   log("[diggy-check] " .. text)
 end
+
+local function depth(x, y) return math.sqrt(x * x + y * y) end
 
 local function wait_or_fail()
   if game.tick - stage_tick > 3600 then error("Diggy 重置超时 stage=" .. tostring(stage), 0) end
@@ -250,19 +280,33 @@ local function check_idempotent_load_and_resources()
   assert(serpent.line(state.surfaces.nauvis.stats) == before and table_size(state.surfaces.nauvis.built_chunks) == chunks,
     "ensure_loaded 重复生成或发奖")
 
-  local a = Resources.ordinary_plan(state, "nauvis", 73, -41, "nauvis")
-  local b = Resources.ordinary_plan(state, "nauvis", 73, -41, "nauvis")
-  assert(serpent.line(a) == serpent.line(b), "同坐标矿脉不确定")
-  local coords = { { 31, 7 }, { 90, -22 }, { -65, 14 }, { 144, 80 }, { -120, -90 } }
-  local forward, reverse = {}, {}
-  for _, p in ipairs(coords) do
-    local plan = Resources.ordinary_plan(state, "nauvis", p[1], p[2], "nauvis")
-    forward[p[1] .. "," .. p[2]] = plan and plan.name .. ":" .. plan.amount or "none"
+  local function in_site(name, x, y)
+    local site = state.surfaces[name].infinite_sites[1]
+    return math.abs(x - site.x) <= site.radius and math.abs(y - site.y) <= site.radius
   end
-  for i = #coords, 1, -1 do
-    local p = coords[i]
-    local plan = Resources.ordinary_plan(state, "nauvis", p[1], p[2], "nauvis")
-    reverse[p[1] .. "," .. p[2]] = plan and plan.name .. ":" .. plan.amount or "none"
+  local function find_plan_samples(surface_name, need)
+    local result = {}
+    for x = -140, 220 do
+      for y = -40, 40 do
+        local plan = Resources.ordinary_plan(state, surface_name, x, y, surface_name)
+        if plan and not in_site(surface_name, x, y) then
+          result[#result + 1] = { x = x, y = y, text = plan.name .. ":" .. plan.amount }
+          if #result >= need then return result end
+        end
+      end
+    end
+    error("找不到非 nil 普通矿样本：" .. surface_name, 0)
+  end
+  local samples = find_plan_samples("nauvis", 5)
+  local a = Resources.ordinary_plan(state, "nauvis", samples[1].x, samples[1].y, "nauvis")
+  local b = Resources.ordinary_plan(state, "nauvis", samples[1].x, samples[1].y, "nauvis")
+  assert(a and b and serpent.line(a) == serpent.line(b), "同坐标矿脉不确定或为空")
+  local forward, reverse = {}, {}
+  for _, sample in ipairs(samples) do forward[sample.x .. "," .. sample.y] = sample.text end
+  for i = #samples, 1, -1 do
+    local sample = samples[i]
+    local plan = assert(Resources.ordinary_plan(state, "nauvis", sample.x, sample.y, "nauvis"))
+    reverse[sample.x .. "," .. sample.y] = plan.name .. ":" .. plan.amount
   end
   assert(serpent.line(forward) == serpent.line(reverse), "矿脉依赖读取顺序")
 
@@ -270,13 +314,40 @@ local function check_idempotent_load_and_resources()
     and Rules.ALIEN_RESOURCE_SCALE.richness == 0.17, "四星 17% 常量错误")
   assert(Resources.richness_example("nauvis", 100) == 1000, "Nauvis 基准储量错误")
   assert(Resources.richness_example("vulcanus", 100) == 170, "外星储量未乘 17%")
-  assert(Resources.richness_example("vulcanus", 100) == 170, "M1 不应实现主星储量倍率")
   check_alien_ore_scale(state)
   assert(Rules.SPAWN_PATCH_AMOUNT == 5000 and Rules.INFINITE_AMOUNT == 300000, "保底/无限矿不应应用 17%")
+  assert(prototypes.entity["crude-oil"].infinite_resource == true
+    and prototypes.entity["sulfuric-acid-geyser"].infinite_resource == true,
+    "Nauvis 原油 / Vulcanus 硫酸泉原型不是原生 infinite")
 
-  local special_a = Resources.special_plan(state, "gleba", 81, 33)
-  local special_b = Resources.special_plan(state, "gleba", 81, 33)
-  assert(serpent.line(special_a) == serpent.line(special_b), "特殊发现不确定")
+  local special_point
+  for x = 25, 220 do
+    for y = -40, 40 do
+      local plan = Resources.special_plan(state, "nauvis", x, y)
+      if plan and plan.name == "crude-oil" and not Resources.ordinary_plan(state, "nauvis", x, y)
+        and not in_site("nauvis", x, y) and depth(x, y) >= 120 then
+        special_point = { x = x, y = y, plan = plan }
+        break
+      end
+    end
+    if special_point then break end
+  end
+  assert(special_point, "找不到非 nil 特殊发现坐标")
+  local special_a = Resources.special_plan(state, "nauvis", special_point.x, special_point.y)
+  local special_b = Resources.special_plan(state, "nauvis", special_point.x, special_point.y)
+  assert(special_a and special_b and serpent.line(special_a) == serpent.line(special_b), "特殊发现不确定")
+  local surface = game.surfaces.nauvis
+  local ss = state.surfaces.nauvis
+  assert(Frontier.make_wall(surface, special_point.x, special_point.y), "特殊发现测试墙创建失败")
+  for _ = 1, State.cover_count(ss, special_point.x, special_point.y) do
+    Frontier.dig_tile(surface, special_point.x, special_point.y, "test")
+  end
+  local before_special = ss.stats.special_created
+  Frontier.flush()
+  assert(ss.stats.special_created == before_special + 1, "首开未触发特殊发现显影")
+  assert(surface.find_entity(special_point.plan.name, { special_point.x + 0.5, special_point.y + 0.5 }),
+    "特殊发现实体未创建")
+
   for _, name in ipairs(Rules.PLANET_ORDER) do
     local site = state.surfaces[name].infinite_sites[1]
     local distance = math.sqrt(site.x ^ 2 + site.y ^ 2)
@@ -285,7 +356,7 @@ local function check_idempotent_load_and_resources()
   end
   State.assert_valid(state)
   assert_serializable(state, "storage.run.diggy")
-  logf("ensure_loaded 幂等、矿脉/特殊发现坐标确定性、四星 17%（无主星倍率）、出生与无限矿豁免通过")
+  logf("ensure_loaded 幂等、非 nil 矿脉/特殊发现确定性与显影、四星17%、原生 infinite 通过")
 end
 
 local function find_ore_tile(state)
@@ -406,6 +477,65 @@ local function check_event_paths(player)
   script.get_event_handler(mark_event) { name = mark_event, tick = game.tick, player_index = player.index, entity = rock }
   assert(not rock.to_be_deconstructed(player.force), "前沿覆盖物未取消机器人拆除标记")
   logf("玩家手挖、伤害死亡、机器人清产出/恢复覆盖/取消拆除标记且不首开通过")
+end
+
+local function check_script_destroy_and_restore()
+  local state = assert(State.active(false))
+  local surface = game.surfaces.nauvis
+  local ss = state.surfaces.nauvis
+  assert(Frontier.make_wall(surface, 218, 200), "script_raised_destroy 测试墙创建失败")
+  local record = ss.covers[State.tile_key(218, 200)][1]
+  local entity = record.entity
+  local event_name = defines.events.script_raised_destroy
+  script.get_event_handler(event_name) { name = event_name, tick = game.tick, entity = entity }
+  entity.destroy()
+  Frontier.flush()
+  assert(State.is_opened(ss, 218, 200), "script_raised_destroy 未接入首开事务")
+
+  assert(Frontier.make_wall(surface, 222, 200), "恢复队列测试墙创建失败")
+  local key = State.tile_key(222, 200)
+  record = ss.covers[key][1]
+  entity = record.entity
+  local health = entity.health
+  entity.destroy()
+  record.entity, record.unit, record.restoring = nil, nil, true
+  local job = {
+    run_id = state.run_id, surface_name = "nauvis", x = 222, y = 200,
+    name = record.name, cover_id = record.id,
+  }
+  state.jobs.restores[#state.jobs.restores + 1] = job
+  Frontier.process_restores()
+  assert(#state.jobs.restores == 0 and record.entity and record.entity.valid and not record.restoring,
+    "process_restores 未按稳定 cover_id 恢复")
+  assert(record.entity.name == record.name and record.entity.health == math.min(health, record.entity.max_health),
+    "恢复覆盖物种类或血量错误")
+end
+
+local function check_charted_chunks(player)
+  local state = assert(State.active(false))
+  local surface = game.surfaces.nauvis
+  local ss = state.surfaces.nauvis
+  surface.request_to_generate_chunks({ 512, 512 }, 1)
+  surface.force_generate_chunk_requests()
+  Generator.prepare_early_chunks(surface)
+  local keys = {}
+  for cy = 15, 16 do
+    for cx = 15, 16 do
+      local key = State.chunk_key(cx, cy)
+      assert(ss.built_chunks[key], "charted 测试前置区块未登记：" .. key)
+      ss.built_chunks[key] = nil
+      keys[#keys + 1] = key
+    end
+  end
+  local event_name = defines.events.on_chunk_charted
+  script.get_event_handler(event_name) {
+    name = event_name, tick = game.tick, surface_index = surface.index, force = player.force,
+    area = { left_top = { x = 480, y = 480 }, right_bottom = { x = 544, y = 544 } },
+  }
+  for _, key in ipairs(keys) do
+    assert(ss.built_chunks[key], "on_chunk_charted 未覆盖 event.area 内全部 chunk：" .. key)
+  end
+  logf("script_raised_destroy、稳定 ID 恢复队列、on_chunk_charted 多 chunk 覆盖通过")
 end
 
 local function check_infinite_resources()
@@ -598,22 +728,241 @@ local function check_stress_results(probe)
   logf("应力实测：150 tick 到期重算取消、16 倍扩散回填、资源保留/重挖不重复、支撑与大型 SA 敌人不埋、热反应堆 cool 通过")
 end
 
+local function check_caverns_and_threats(player)
+  local state = assert(State.active(false))
+  local surface = game.surfaces.nauvis
+  local ss = state.surfaces.nauvis
+  local saved_time_factor = game.map_settings.enemy_evolution.time_factor
+  game.map_settings.enemy_evolution.time_factor = 0
+
+  -- 宝箱：先定位实际命中坐标并验证计划确定，再走首开显影。
+  local chest_point
+  for x = 26, 220 do
+    for y = -40, 40 do
+      local plan = Caverns.chest_plan(state, "nauvis", x, y)
+      if plan and not Caverns.serpent_plan(state, "nauvis", x, y) then
+        chest_point = { x = x, y = y, plan = plan }
+        break
+      end
+    end
+    if chest_point then break end
+  end
+  assert(chest_point, "找不到宝箱概率命中坐标")
+  local chest_again = assert(Caverns.chest_plan(state, "nauvis", chest_point.x, chest_point.y))
+  assert(serpent.line(chest_again) == serpent.line(chest_point.plan), "宝箱计划不确定")
+  assert(chest_point.plan.tier == "wooden-chest" or chest_point.plan.tier == "iron-chest"
+    or chest_point.plan.tier == "steel-chest", "宝箱分档错误")
+  assert(#chest_point.plan.items >= 2, "宝箱内容过少")
+  for _, item in ipairs(chest_point.plan.items) do
+    assert(prototypes.item[item.name] and type(item.count) == "number" and item.count > 0, "宝箱物品无效")
+  end
+  assert(Caverns.chest_plan(state, "nauvis", 110, 0, true).tier == "iron-chest"
+    and Caverns.chest_plan(state, "nauvis", 260, 0, true).tier == "steel-chest", "铁/钢箱深度分档错误")
+  local weights = {}
+  for _, entry in ipairs(Rules.CAVERNS.ROOM_TYPES) do weights[entry.kind] = entry.weight end
+  assert(weights.empty == 50 and weights.nest == 30 and weights.treasury == 15 and weights.oasis == 8,
+    "房间类型权重不是 50/30/15/8")
+  assert(Frontier.make_wall(surface, chest_point.x, chest_point.y), "宝箱测试墙创建失败")
+  local before_chests = ss.stats.chests
+  for _ = 1, State.cover_count(ss, chest_point.x, chest_point.y) do
+    Frontier.dig_tile(surface, chest_point.x, chest_point.y, "test")
+  end
+  Frontier.flush()
+  assert(ss.stats.chests == before_chests + 1, "首开 0.5% 宝箱未生成")
+  local chest = assert(surface.find_entity(chest_point.plan.tier,
+    { chest_point.x + 0.5, chest_point.y + 0.5 }), "宝箱实体缺失或分档错误")
+  assert(not chest.get_inventory(defines.inventory.chest).is_empty(), "宝箱内容为空")
+
+  -- 蛇形洞：定位命中并实际开凿，重叠格第二次不重复结算。
+  local serpent_plan
+  for x = 32, 180 do
+    for y = -40, 40 do
+      local plan = Caverns.serpent_plan(state, "nauvis", x, y)
+      if plan and #plan.tiles > 0 then
+        serpent_plan = plan
+        break
+      end
+    end
+    if serpent_plan then break end
+  end
+  assert(serpent_plan, "找不到蛇形洞概率命中坐标")
+  local serpent_again = assert(Caverns.serpent_plan(state, "nauvis", serpent_plan.x, serpent_plan.y))
+  assert(serpent_again.length == serpent_plan.length and #serpent_again.tiles == #serpent_plan.tiles,
+    "蛇形洞计划不确定")
+  assert(serpent_plan.length >= 12 and serpent_plan.length <= 40, "蛇形洞长度越界")
+  local before_caves = ss.stats.serpent_caves
+  local carved = Caverns.apply_serpent(state, surface, serpent_plan)
+  assert(carved > 0 and ss.stats.serpent_caves == before_caves + 1, "蛇形洞开凿失败")
+  assert(State.is_opened(ss, serpent_plan.x, serpent_plan.y), "蛇形洞入口未登记 opened")
+  local carved_again = Caverns.apply_serpent(state, surface, serpent_plan)
+  assert(carved_again == 0 and ss.stats.serpent_caves == before_caves + 1, "蛇形洞重叠格重复结算")
+
+  -- 宝库房：沙虫守卫全灭后 15 秒按真实应力稀疏塌方。
+  open_bare_zone(state, surface, 380, 300, 5)
+  local treasury = Caverns.create_room(state, surface, 380, 300, 5, "treasury", false)
+  assert(#treasury.guards > 0, "宝库房未生成沙虫守卫")
+  assert(Stress.compute_cell(surface, 380, 300) > Rules.STRESS.COLLAPSE_CENTI * Rules.STRESS.MICRO,
+    "宝库房测试区应力不足")
+  for _, guard in ipairs(treasury.guards) do
+    if guard and guard.valid then assert(guard.die(player.force, player.character), "沙虫守卫死亡模拟失败") end
+  end
+  local room_job = assert(Caverns.get_room_collapse_job(state, treasury.id), "最后守卫死亡未排 15 秒塌方")
+  assert(room_job.due == game.tick + Rules.CAVERNS.GUARD_COLLAPSE_DELAY, "房间塌方延迟不是 15 秒")
+  local room_due = room_job.due
+
+  -- 绿洲：永久稳定，不进入塌方判定。
+  open_bare_zone(state, surface, 420, 300, 5)
+  local oasis = Caverns.create_room(state, surface, 420, 300, 5, "oasis", false)
+  assert(Caverns.room_is_stable("nauvis", 420, 300) and Stress.compute_cell(surface, 420, 300) == 0,
+    "绿洲未被应力永久豁免")
+  Stress.recompute(surface, 420, 300)
+  assert(not Stress.get_collapse_job(state, "nauvis", 420, 300), "绿洲错误建立塌方倒计时")
+
+  -- 噪音：同 48×48 区超阈值出兵，冷却 90 秒内不再出兵，增大噪音只增强波次。
+  open_bare_zone(state, surface, 460, 300, 7)
+  local machines = {}
+  local positions = {
+    { 456.5, 295.5 }, { 459.5, 295.5 }, { 462.5, 295.5 },
+    { 456.5, 298.5 }, { 459.5, 298.5 }, { 462.5, 298.5 },
+    { 456.5, 301.5 }, { 459.5, 301.5 }, { 462.5, 301.5 },
+    { 456.5, 304.5 }, { 459.5, 304.5 }, { 462.5, 304.5 },
+  }
+  for i = 1, 6 do
+    local machine = assert(surface.create_entity {
+      name = "assembling-machine-3", position = { x = positions[i][1], y = positions[i][2] }, force = player.force,
+    }, "噪音测试机器创建失败")
+    machines[#machines + 1] = machine
+  end
+  assert(Frontier.make_wall(surface, 467, 300, true), "噪音测试裸露岩面创建失败")
+  state.noise.by_surface.nauvis = nil
+  local enemy_area = { { 440, 280 }, { 480, 320 } }
+  local before_noise_waves = ss.stats.noise_waves
+  Threats.scan_surface(surface, state)
+  local ns = assert(state.noise.by_surface.nauvis)
+  assert(ns.waves == 1 and ss.stats.noise_waves == before_noise_waves + 1, "噪音超阈值未触发首波")
+  local first_enemies = #surface.find_entities_filtered { area = enemy_area, force = "enemy" }
+  assert(first_enemies > 0, "噪音波次未生成敌人")
+  for i = 7, 12 do
+    machines[#machines + 1] = assert(surface.create_entity {
+      name = "assembling-machine-3", position = { x = positions[i][1], y = positions[i][2] }, force = player.force,
+    }, "第二波噪音机器创建失败")
+  end
+  Threats.scan_surface(surface, state)
+  assert(ns.waves == 1, "90 秒冷却内重复出兵")
+  ns.last_attack = game.tick - Rules.THREATS.NOISE_MIN_INTERVAL
+  Threats.scan_surface(surface, state)
+  local second_enemies = #surface.find_entities_filtered { area = enemy_area, force = "enemy" }
+  assert(ns.waves == 2 and second_enemies > first_enemies, "大基地噪音未增强波次")
+
+  local efficiency_base = Threats.entity_noise(machines[1])
+  local inv = machines[1].get_module_inventory and machines[1].get_module_inventory()
+  if inv then
+    assert(inv.insert { name = "efficiency-module", count = 1 } == 1, "效率模块插入失败")
+    assert(Threats.entity_noise(machines[1]) < efficiency_base, "效率模块未降噪")
+    inv.clear()
+    assert(inv.insert { name = "speed-module", count = 1 } == 1, "速度模块插入失败")
+    assert(Threats.entity_noise(machines[1]) > efficiency_base, "速度模块未增噪")
+  else
+    error("组装机无法读取模块库存", 0)
+  end
+
+  -- 挖掘刷怪：定位 2% 命中坐标，走 5 秒震动预警与到期出怪。
+  local rumble_x, rumble_y, rumble_plan
+  for x = 520, 680 do
+    for y = -30, 30 do
+      local plan = Threats.rumble_plan(state, "nauvis", x, y)
+      if plan then rumble_x, rumble_y, rumble_plan = x, y, plan; break end
+    end
+    if rumble_plan then break end
+  end
+  assert(rumble_plan, "找不到挖掘刷怪概率命中坐标")
+  for x = 80, 120 do
+    assert(Threats.rumble_plan(state, "vulcanus", x, 0) == nil, "Vulcanus 不应返回普通挖掘刷怪计划")
+  end
+  open_bare_zone(state, surface, rumble_x, rumble_y, 4)
+  local before_rumbles = ss.stats.rumble_warnings
+  Threats.on_first_open(state, surface, rumble_x, rumble_y)
+  assert(ss.stats.rumble_warnings == before_rumbles + 1, "首开挖掘刷怪未进入 5 秒预警")
+  local rumble_key = "nauvis:" .. State.tile_key(rumble_x, rumble_y)
+  assert(state.jobs.rumbles_index[rumble_key], "刷怪任务未登记")
+  local rumble_due = game.tick + Rules.THREATS.RUMBLE_DELAY
+  local evolution_before = game.forces.enemy.get_evolution_factor(surface)
+
+  return {
+    room = treasury, room_due = room_due, oasis = oasis,
+    rumble_x = rumble_x, rumble_y = rumble_y, rumble_key = rumble_key, rumble_due = rumble_due,
+    rumble_spawned = ss.stats.rumble_spawned, room_collapses = ss.stats.room_collapses,
+    evolution = evolution_before, saved_time_factor = saved_time_factor,
+  }
+end
+
+local function check_caverns_threats_results(probe)
+  local state = assert(State.active(false))
+  local surface = game.surfaces.nauvis
+  local ss = state.surfaces.nauvis
+  assert(Caverns.get_room_collapse_job(state, probe.room.id) == nil, "宝库房塌方任务未到期处理")
+  assert(ss.stats.room_collapses >= probe.room_collapses + 1, "宝库房未按真实应力稀疏塌方")
+  local room_cover = 0
+  for dy = -probe.room.radius, probe.room.radius do
+    for dx = -probe.room.radius, probe.room.radius do
+      if dx * dx + dy * dy <= probe.room.radius * probe.room.radius then
+        room_cover = room_cover + State.cover_count(ss, probe.room.x + dx, probe.room.y + dy)
+      end
+    end
+  end
+  assert(room_cover > 0, "宝库房稀疏塌方未回填任何覆盖")
+  for dy = -probe.oasis.radius, probe.oasis.radius do
+    for dx = -probe.oasis.radius, probe.oasis.radius do
+      if dx * dx + dy * dy <= probe.oasis.radius * probe.oasis.radius then
+        assert(State.cover_count(ss, probe.oasis.x + dx, probe.oasis.y + dy) == 0, "永久绿洲被塌方覆盖")
+      end
+    end
+  end
+  assert(state.jobs.rumbles_index[probe.rumble_key] == nil, "震动预警任务未到期处理")
+  assert(ss.stats.rumble_spawned > probe.rumble_spawned, "5 秒震动预警后未出怪")
+  assert(#surface.find_entities_filtered {
+    area = { { probe.rumble_x - 8, probe.rumble_y - 8 }, { probe.rumble_x + 8, probe.rumble_y + 8 } },
+    force = "enemy",
+  } > 0, "刷怪坐标附近没有敌人")
+  game.map_settings.enemy_evolution.time_factor = probe.saved_time_factor
+  assert(game.forces.enemy.get_evolution_factor(surface) == probe.evolution, "挖掘刷怪不应改变 evolution")
+  assert(game.map_settings.enemy_expansion.enabled == false, "挖掘/刷怪不应重开敌人扩张")
+  State.assert_valid(state)
+  logf("宝箱分档/蛇形洞去重/守卫15秒稀疏塌方/绿洲永久稳定/噪音冷却与大基地增强/5秒震动刷怪且不加 evolution 通过")
+end
+
 local function run_diggy_checks(player)
   check_caves_and_markets()
   check_idempotent_load_and_resources()
   check_stress_math()
   check_first_open_and_frontier()
   check_event_paths(player)
+  check_script_destroy_and_restore()
+  check_charted_chunks(player)
   check_infinite_resources()
+  e_probe = check_caverns_and_threats(player)
   stress_probe = check_stress_actual(player)
-  logf("storage 可序列化检查通过（应力/异步用例将在 150 tick 后复核）")
+  logf("storage 可序列化检查通过（M3 房间/刷怪/噪音与应力异步用例随后复核）")
+end
+
+local function check_spawn_landing(player)
+  local pos = assert(player.character and player.character.position)
+  local map = Maps.by_id.diggy
+  assert(map.spawn.allowed(pos.x, pos.y), "重置后玩家落点不满足 spawn.allowed")
+  local tile = game.surfaces.nauvis.get_tile(math.floor(pos.x), math.floor(pos.y))
+  assert(tile.name ~= "water", "重置后玩家落在水池")
+  assert((pos.x - 0.5) ^ 2 + (pos.y - 4.5) ^ 2 > 4, "重置后玩家落在市场")
+  for _, patch in ipairs(Rules.SPAWN_PATCHES.nauvis) do
+    assert((pos.x - patch.x) ^ 2 + (pos.y - patch.y) ^ 2 > patch.radius ^ 2, "重置后玩家落在矿脉")
+  end
 end
 
 local function check_new_run()
   local state = assert(State.active(false))
   assert(storage.run.id == run_before + 1 and state.run_id == storage.run.id, "同图重开 run_id 未恰增 1")
-  assert(#state.jobs.digs == 0 and #state.jobs.collapses == 0 and #state.jobs.restores == 0,
-    "同图重开残留旧挖掘/塌方/恢复任务")
+  assert(#state.jobs.digs == 0 and #state.jobs.collapses == 0 and #state.jobs.restores == 0
+    and #state.jobs.room_collapses == 0 and #state.jobs.rumbles == 0,
+    "同图重开残留旧挖掘/塌方/恢复/房间/刷怪任务")
   for _, job in ipairs(state.jobs.stress_cells) do
     assert(job.run_id == state.run_id, "同图重开残留旧周目应力任务")
   end
@@ -621,6 +970,7 @@ local function check_new_run()
   assert(state.surfaces.nauvis.stats.first_opens == 0 and not State.is_opened(state.surfaces.nauvis, probed_x, probed_y),
     "同图重开残留 opened/统计")
   check_caves_and_markets()
+  Frontier.prune_invalid_covers(state) -- 正常运行时由下一 tick 分帧入口清理市场清障留下的失效记录。
   State.assert_valid(state)
   logf("框架 Reset 同图重开：run_id +1、opened/任务/市场/出生洞重建通过")
 end
@@ -647,11 +997,13 @@ Event.on_nth_tick(1, function()
         end
         run_before = storage.run.id
         stage_tick = game.tick
+        move_in_seen = false
         assert(Reset.begin("diggy"))
         stage = 1
       end
     elseif stage == 1 then
       if Reset.get_state() == "idle" and storage.run.id > run_before then
+        assert(move_in_seen, "首次重建 move_in 期间未观测到 spawn.allowed 回调")
         run_diggy_checks(game.players[1])
         stage_tick = game.tick
         stage = "prime_drill"
@@ -686,12 +1038,17 @@ Event.on_nth_tick(1, function()
         stress_probe.reactor.temperature = 1000
       end
       local state = assert(State.active(false))
-      local done = game.tick >= stress_probe.deadline
+      local e_done = e_probe and game.tick >= e_probe.room_due
+        and Caverns.get_room_collapse_job(state, e_probe.room.id) == nil
+        and game.tick >= e_probe.rumble_due
+        and state.jobs.rumbles_index[e_probe.rumble_key] == nil
+      local done = e_done and game.tick >= stress_probe.deadline
         and Stress.get_collapse_job(state, "nauvis", stress_probe.sx, stress_probe.sy) == nil
         and Stress.get_collapse_job(state, "nauvis", stress_probe.tx, stress_probe.ty) == nil
         and drill_probe.ore.valid and drill_probe.ore.amount < Rules.INFINITE_AMOUNT
       if done then
         check_stress_results(stress_probe)
+        check_caverns_threats_results(e_probe)
         local drill, ore = drill_probe.drill, drill_probe.ore
         assert(drill_probe.refilled and drill.valid and ore.valid, "无限矿/采矿机未继续存在")
         assert(drill.status == 1 and drill.mining_target == ore, "回填后在位采矿机未继续工作或丢失 target")
@@ -701,6 +1058,7 @@ Event.on_nth_tick(1, function()
           .. " amount=" .. ore.amount)
         run_before = storage.run.id
         stage_tick = game.tick
+        move_in_seen = false
         assert(Reset.begin("diggy"))
         stage = 2
       else
@@ -708,6 +1066,8 @@ Event.on_nth_tick(1, function()
       end
     elseif stage == 2 then
       if Reset.get_state() == "idle" and storage.run.id > run_before then
+        assert(move_in_seen, "同图重置 move_in 期间未观测到 spawn.allowed 回调")
+        check_spawn_landing(game.players[1])
         check_new_run()
         run_before = storage.run.id
         stage_tick = game.tick

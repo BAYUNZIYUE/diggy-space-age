@@ -6,6 +6,11 @@ local Generator = require("maps.diggy.generator")
 local Frontier = require("maps.diggy.frontier")
 local Resources = require("maps.diggy.resources")
 local Stress = require("maps.diggy.stress")
+local Caverns = require("maps.diggy.caverns")
+local Threats = require("maps.diggy.threats")
+
+Frontier.add_first_open_hook(Caverns.on_first_open)
+Frontier.add_first_open_hook(Threats.on_first_open)
 
 local Main = {}
 
@@ -14,7 +19,6 @@ function Main.rebuild(r)
   local seed = nauvis.map_gen_settings.seed or game.default_map_gen_settings.seed or 1
   local state = State.new(storage.run, seed)
   Resources.init(state)
-  Generator.bind(state)
 
   state.saved_settings.enemy_expansion_enabled = game.map_settings.enemy_expansion.enabled
   game.map_settings.enemy_expansion.enabled = false
@@ -51,8 +55,8 @@ function Main.leave()
   if state.saved_settings and state.saved_settings.enemy_expansion_enabled ~= nil then
     game.map_settings.enemy_expansion.enabled = state.saved_settings.enemy_expansion_enabled
   end
-  Generator.unbind()
   Stress.leave(state)
+  Caverns.leave(state)
   -- 后续 caverns/lava/demolishers 在这里清渲染与本地缓存；清图仍归框架。
 end
 
@@ -60,7 +64,6 @@ function Main.ensure_loaded()
   local state = State.current()
   if not state then return false end
   -- 只重绑模块缓存；不得重新生成区块、市场、矿点或发首开奖励。
-  Generator.bind(state)
   State.rebind(state)
   return true
 end
@@ -75,7 +78,9 @@ Event.on_nth_tick(1, function()
   Frontier.process_restores()
   Frontier.process(Rules.DIG_BUDGET)
   Stress.process()
-  -- 后续挂点：liquids.process → rumbles.process。
+  Caverns.process()
+  Threats.process()
+  -- 后续挂点：lava/demolishers/focus。
 end)
 
 Event.on_load(function()

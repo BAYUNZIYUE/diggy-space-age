@@ -169,4 +169,46 @@ Rules.SPAWN_WATER = { x = 0, y = -7, size = 3 }
 Rules.SPAWN_PILLARS = { { -9, 0 }, { 9, 0 }, { 0, -9 }, { 0, 9 } }
 Rules.SPAWN_CHEST = { x = 2, y = 2 }
 
+-- §2.7 宝箱、蛇形洞、房间与守卫。
+Rules.CAVERNS = {
+  CHEST_MIN_DEPTH = 25,
+  CHEST_CHANCE = 0.005,
+  SERPENT_MIN_DEPTH = 30,
+  SERPENT_CHANCE = 0.02,
+  SERPENT_MIN_LENGTH = 12,
+  SERPENT_MAX_LENGTH = 40,
+  SERPENT_WIDTH = 3,
+  ROOM_CHANCE = 0.4,
+  ROOM_MIN_RADIUS = 6,
+  ROOM_MAX_RADIUS = 14,
+  GUARD_COLLAPSE_DELAY = 15 * 60,
+  ROOM_TYPES = {
+    { kind = "empty", weight = 50, min_depth = 0 },
+    { kind = "nest", weight = 30, min_depth = 40 },
+    { kind = "treasury", weight = 15, min_depth = 50 },
+    { kind = "oasis", weight = 8, min_depth = 60 },
+  },
+}
+
+-- §2.7 挖掘刷怪与 48×48 机器噪音。
+Rules.THREATS = {
+  RUMBLE_MIN_DEPTH = 40,
+  RUMBLE_CHANCE = 0.02,
+  RUMBLE_DELAY = 5 * 60,
+  NOISE_INTERVAL = 300,
+  NOISE_REGION_SIZE = 48,
+  NOISE_THRESHOLD = 24,
+  NOISE_MIN_INTERVAL = 90 * 60,
+  NOISE_SCAN_RADIUS = 96,
+  NOISE_MACHINE = {
+    ["burner-mining-drill"] = 3, ["electric-mining-drill"] = 4,
+    ["assembling-machine-1"] = 3, ["assembling-machine-2"] = 4, ["assembling-machine-3"] = 5,
+    ["stone-furnace"] = 2, ["steel-furnace"] = 3, ["electric-furnace"] = 4,
+    boiler = 4, ["steam-engine"] = 3, ["steam-turbine"] = 4,
+    lab = 6, ["rocket-silo"] = 20,
+  },
+  MODULE_EFFICIENCY = { ["efficiency-module"] = 0.15, ["efficiency-module-2"] = 0.25, ["efficiency-module-3"] = 0.35 },
+  MODULE_SPEED = { ["speed-module"] = 0.2, ["speed-module-2"] = 0.35, ["speed-module-3"] = 0.5 },
+}
+
 return Rules

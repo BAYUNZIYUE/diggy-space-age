@@ -9,9 +9,14 @@ local Resources = require("maps.diggy.resources")
 local Frontier = {}
 local CAUSE_ID = { player = 1, damage = 2, script = 3, robot = 4, test = 5 }
 local geometry_listener = nil
+local first_open_hooks = {}
 
 function Frontier.set_geometry_listener(listener)
   geometry_listener = listener
+end
+
+function Frontier.add_first_open_hook(hook)
+  first_open_hooks[#first_open_hooks + 1] = hook
 end
 
 local function geometry_changed(surface, x, y, radius)
@@ -24,7 +29,9 @@ end
 
 local function register_cover(ss, x, y, entity)
   if not entity then return nil end
+  ss.next_cover_id = (ss.next_cover_id or 0) + 1
   local record = {
+    id = ss.next_cover_id,
     entity = entity,
     unit = entity.unit_number,
     name = entity.name,
@@ -189,9 +196,33 @@ local function open_job(state, job)
   ss.stats.first_opens = ss.stats.first_opens + 1
   surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, job.x, job.y), position = { job.x, job.y } } }, true)
   Resources.reveal(state, surface, job.x, job.y)
-  -- M2 挂点：caverns/threats/lava/demolishers 依次复用本事务，不另发首开。
+  for _, hook in ipairs(first_open_hooks) do hook(state, surface, job.x, job.y) end
   advance_frontier(state, surface, job.x, job.y)
   geometry_changed(surface, job.x, job.y, Rules.STRESS.BASE_RADIUS + 2)
+end
+
+--- 蛇形洞/房间内部开格：同一 opened 事务与资源显影，但不递归触发随机洞/刷怪滚签。
+function Frontier.open_carved_tile(state, surface, x, y)
+  local ss = state and surface and surface.valid and state.surfaces[surface.name]
+  if not ss or State.is_opened(ss, x, y) then return false end
+  Generator.ensure_generated_at(surface, x, y)
+  local key = State.tile_key(x, y)
+  local covers = ss.covers[key]
+  if covers then
+    for i = #covers, 1, -1 do
+      local record = table.remove(covers, i)
+      if record.unit then ss.cover_units[tostring(record.unit)] = nil end
+      if record.entity and record.entity.valid then record.entity.destroy() end
+    end
+    ss.covers[key] = nil
+  end
+  State.mark_opened(ss, x, y)
+  ss.stats.first_opens = ss.stats.first_opens + 1
+  surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, x, y), position = { x, y } } }, true, false)
+  Resources.reveal(state, surface, x, y)
+  advance_frontier(state, surface, x, y)
+  geometry_changed(surface, x, y, Rules.STRESS.BASE_RADIUS + 2)
+  return true
 end
 
 function Frontier.sort_jobs(jobs)
@@ -201,9 +232,31 @@ function Frontier.sort_jobs(jobs)
   return sorted
 end
 
+function Frontier.prune_invalid_covers(state)
+  if not state then return 0 end
+  local removed = 0
+  for _, name in ipairs(Rules.PLANET_ORDER) do
+    local ss = state.surfaces[name]
+    for key, covers in pairs(ss.covers) do
+      for i = #covers, 1, -1 do
+        local record = covers[i]
+        if not record.restoring and not (record.entity and record.entity.valid) then
+          if record.unit then ss.cover_units[tostring(record.unit)] = nil end
+          table.remove(covers, i)
+          removed = removed + 1
+        end
+      end
+      if #covers == 0 then ss.covers[key] = nil end
+    end
+  end
+  return removed
+end
+
 function Frontier.process(budget)
   local state = State.active(false)
-  if not state or #state.jobs.digs == 0 then return 0 end
+  if not state then return 0 end
+  Frontier.prune_invalid_covers(state)
+  if #state.jobs.digs == 0 then return 0 end
   local sorted = Frontier.sort_jobs(state.jobs.digs)
   local count = math.min(budget or #sorted, #sorted)
   for i = 1, count do
@@ -228,7 +281,9 @@ end
 
 function Frontier.process_restores()
   local state = State.active(false)
-  if not state or #state.jobs.restores == 0 then return end
+  if not state then return end
+  Frontier.prune_invalid_covers(state)
+  if #state.jobs.restores == 0 then return end
   for index = #state.jobs.restores, 1, -1 do
     local job = state.jobs.restores[index]
     local surface = game.surfaces[job.surface_name]
@@ -237,11 +292,17 @@ function Frontier.process_restores()
       table.remove(state.jobs.restores, index)
     else
       local covers = ss.covers[State.tile_key(job.x, job.y)]
-      local record = covers and covers[job.cover_index]
-      if not record then
+      local record, record_index
+      for i, cover in ipairs(covers or {}) do
+        if cover.id == job.cover_id then record, record_index = cover, i break end
+      end
+      if not record or record.name ~= job.name then
         table.remove(state.jobs.restores, index)
       else
-        local entity = surface.create_entity { name = record.name, position = { record.px, record.py }, force = "neutral" }
+        local entity = surface.create_entity {
+          name = record.name, position = { record.px, record.py }, force = "neutral",
+          raise_built = false, create_build_effect_smoke = false, spawn_decorations = false,
+        }
         if entity then
           record.entity, record.unit, record.restoring = entity, entity.unit_number, nil
           if record.unit then ss.cover_units[tostring(record.unit)] = State.tile_key(job.x, job.y) end
@@ -303,7 +364,7 @@ Event.add(defines.events.on_robot_mined_entity, function(event)
   local index, record
   for i, cover in ipairs(covers or {}) do
     if (entity.unit_number and cover.unit == entity.unit_number) or (not entity.unit_number and cover.entity == entity) then
-      index, record = i, cover
+      record = cover
       break
     end
   end
@@ -324,7 +385,7 @@ Event.add(defines.events.on_robot_mined_entity, function(event)
   else
     record.entity, record.unit, record.restoring = nil, nil, true
     state.jobs.restores[#state.jobs.restores + 1] = {
-      run_id = state.run_id, surface_name = surface_name, x = x, y = y, cover_index = index,
+      run_id = state.run_id, surface_name = surface_name, x = x, y = y, name = record.name, cover_id = record.id,
     }
   end
   ss.stats.robot_restores = ss.stats.robot_restores + 1

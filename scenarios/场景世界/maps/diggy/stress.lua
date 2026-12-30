@@ -2,12 +2,14 @@
 local Event = require("utils.event")
 local Safety = require("nuclear_safety")
 local Rules = require("maps.diggy.rules")
+local Hash = require("maps.diggy.hash")
 local State = require("maps.diggy.state")
 local Frontier = require("maps.diggy.frontier")
 
 local Stress = {}
 local C = Rules.STRESS
 local masks, kernels = {}, {}
+local room_stability = nil
 
 local function weight_at(mask, x, y)
   local row = mask.weights[x]
@@ -154,6 +156,10 @@ local function cell_exists(ss, surface, cell_x, cell_y)
   return false
 end
 
+function Stress.set_room_stability(checker)
+  room_stability = checker
+end
+
 function Stress.compute_cell(surface, cell_x, cell_y)
   local state = State.active(true)
   local ss = state and state.surfaces[surface.name]
@@ -212,7 +218,13 @@ function Stress.compute_cell(surface, cell_x, cell_y)
       end
     end
   end
-  return Stress.compute_geometry({ open = open, supports = supports, floors = floors, floor_tiles = floor_tiles }, cell_x, cell_y)
+  local score, terms = Stress.compute_geometry({
+    open = open, supports = supports, floors = floors, floor_tiles = floor_tiles,
+  }, cell_x, cell_y)
+  if room_stability and room_stability(surface.name, cell_x, cell_y) then
+    return 0, { open_micro = terms.open_micro, support_micro = terms.support_micro, floor_centi = terms.floor_centi, stable = true }
+  end
+  return score, terms
 end
 
 local function cell_job_key(surface_name, x, y)
@@ -475,6 +487,39 @@ function Stress.process_collapses()
   local count = math.min(C.COLLAPSE_BUDGET, #due)
   for i = 1, count do Stress.execute_job(state, due[i]) end
   return count
+end
+
+function Stress.sparse_collapse(surface, center_x, center_y, radius)
+  local state = State.active(true)
+  local ss = state and state.surfaces[surface.name]
+  if not ss then return 0 end
+  local rocks = 0
+  local min_x = 2 * math.floor((center_x - radius) / 2)
+  local max_x = 2 * math.floor((center_x + radius) / 2)
+  local min_y = 2 * math.floor((center_y - radius) / 2)
+  local max_y = 2 * math.floor((center_y + radius) / 2)
+  for cy = min_y, max_y, 2 do
+    for cx = min_x, max_x, 2 do
+      local dx, dy = cx + 1 - center_x, cy + 1 - center_y
+      if dx * dx + dy * dy <= radius * radius and cell_exists(ss, surface, cx, cy)
+        and Stress.compute_cell(surface, cx, cy) > C.COLLAPSE_CENTI * C.MICRO then
+        for oy = 0, 1 do
+          for ox = 0, 1 do
+            local tx, ty = cx + ox, cy + oy
+            if Hash.unit(state.seed, surface.name, tx, ty, "sparse-collapse") < 0.55
+              and fill_tile(state, surface, tx, ty) then
+              rocks = rocks + 1
+            end
+          end
+        end
+      end
+    end
+  end
+  if rocks > 0 then
+    ss.stats.collapse_tiles = ss.stats.collapse_tiles + rocks
+    Stress.invalidate(surface, center_x, center_y, radius + C.BASE_RADIUS)
+  end
+  return rocks
 end
 
 function Stress.process()

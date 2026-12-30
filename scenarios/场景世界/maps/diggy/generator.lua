@@ -1,11 +1,11 @@
 -- Diggy：表面参数、统一区块虚空化、出生洞地板与安全落点。
 local Event = require("utils.event")
+local Safety = require("nuclear_safety")
 local Rules = require("maps.diggy.rules")
 local Hash = require("maps.diggy.hash")
 local State = require("maps.diggy.state")
 
 local Generator = {}
-local bound_run_id = nil
 
 local function chunk_left(value)
   return math.floor(value / Rules.CHUNK_SIZE) * Rules.CHUNK_SIZE
@@ -13,14 +13,6 @@ end
 
 local function chunk_key_left(x, y)
   return State.chunk_key(math.floor(x / Rules.CHUNK_SIZE), math.floor(y / Rules.CHUNK_SIZE))
-end
-
-function Generator.bind(state)
-  bound_run_id = state and state.run_id or nil
-end
-
-function Generator.unbind()
-  bound_run_id = nil
 end
 
 function Generator.configure_surface(state, name, surface)
@@ -77,6 +69,7 @@ local function clear_native_entities(surface, left_x, left_y)
     local x, y = math.floor(entity.position.x), math.floor(entity.position.y)
     local centered_here = x >= left_x and x < left_x + Rules.CHUNK_SIZE and y >= left_y and y < left_y + Rules.CHUNK_SIZE
     if centered_here and entity.valid and entity.type ~= "character" and entity.force ~= game.forces.player then
+      Safety.cool(entity)
       entity.destroy()
     end
   end
@@ -169,7 +162,7 @@ function Generator.build_spawn_terrain(surface, name)
 end
 
 function Generator.spawn_allowed(x, y)
-  local state = State.active(false)
+  local state = State.active(true)
   local surface = game.surfaces.nauvis
   if not state or not surface or not surface.valid then return false end
   if x * x + y * y >= Rules.SPAWN_RADIUS.nauvis ^ 2 then return false end
@@ -199,15 +192,18 @@ if defines.events.on_chunk_charted then
   Event.add(defines.events.on_chunk_charted, function(event)
     local surface = game.surfaces[event.surface_index]
     local state = State.active(true)
-    if not surface or not surface.valid or not state or not state.surfaces[surface.name] then return end
-    local left = event.area and event.area.left_top
-    if left then Generator.ensure_chunk(surface, left.x, left.y) end
+    if not surface or not surface.valid or not state or not state.surfaces[surface.name] or not event.area then return end
+    local left, right = event.area.left_top, event.area.right_bottom
+    local min_cx = math.floor(left.x / Rules.CHUNK_SIZE)
+    local min_cy = math.floor(left.y / Rules.CHUNK_SIZE)
+    local max_cx = math.floor((right.x - 1) / Rules.CHUNK_SIZE)
+    local max_cy = math.floor((right.y - 1) / Rules.CHUNK_SIZE)
+    for cy = min_cy, max_cy do
+      for cx = min_cx, max_cx do
+        Generator.ensure_chunk(surface, cx * Rules.CHUNK_SIZE, cy * Rules.CHUNK_SIZE)
+      end
+    end
   end)
 end
-
-Event.on_load(function()
-  local state = State.current()
-  if state then Generator.bind(state) end
-end)
 
 return Generator

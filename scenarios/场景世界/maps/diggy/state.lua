@@ -11,6 +11,7 @@ local function new_surface(name)
     covers = {},
     cover_units = {},
     infinite_sites = {},
+    next_cover_id = 0,
     spawn_ready = false,
     stress = { warnings = {} },
     stats = {
@@ -23,6 +24,15 @@ local function new_surface(name)
       collapses = 0,
       collapses_held = 0,
       collapse_tiles = 0,
+      chests = 0,
+      serpent_caves = 0,
+      rooms = 0,
+      guards_spawned = 0,
+      guards_killed = 0,
+      room_collapses = 0,
+      rumble_warnings = 0,
+      rumble_spawned = 0,
+      noise_waves = 0,
     },
   }
 end
@@ -36,9 +46,12 @@ function State.new(run, seed)
     jobs = {
       digs = {}, digs_index = {}, restores = {},
       stress_cells = {}, stress_cells_index = {}, collapses = {}, collapses_index = {},
+      room_collapses = {}, room_collapses_index = {},
+      rumbles = {}, rumbles_index = {},
     },
     focus = {}, -- 后续主星选择的预留命名空间；当前不实现选择或任何加成。
-    rooms = {}, demolishers = {}, noise = {},
+    rooms = {}, demolishers = {},
+    noise = { last_scan = 0, by_surface = {} },
     victory = { last = {}, achieved = false },
     saved_settings = { surfaces = {} },
   }
@@ -62,7 +75,8 @@ function State.active(allow_rebuild)
   if not state then return nil end
   local reset = storage.reset or { state = "idle" }
   if reset.state == "idle" then return state, run end
-  if allow_rebuild and reset.state == "running" and reset.phase == "rebuild" and reset.preset_id == Rules.ID then
+  if allow_rebuild and reset.state == "running" and reset.preset_id == Rules.ID
+    and (reset.phase == "rebuild" or reset.phase == "move_in") then
     return state, run
   end
   return nil
@@ -109,42 +123,133 @@ end
 function State.rebind(state)
   if not state then return false end
   state.jobs = state.jobs or {}
-  for _, field in ipairs({ "digs", "restores", "stress_cells", "collapses" }) do
+  for _, field in ipairs({ "digs", "restores", "stress_cells", "collapses", "room_collapses", "rumbles" }) do
     state.jobs[field] = state.jobs[field] or {}
     state.jobs[field .. "_index"] = state.jobs[field .. "_index"] or {}
   end
   state.jobs.respawns, state.jobs.respawns_index = nil, nil
+  state.jobs.rumbles_index = state.jobs.rumbles_index or {}
+  state.rooms = state.rooms or {}
+  state.noise = state.noise or {}
+  state.noise.by_surface = state.noise.by_surface or {}
+  state.noise.last_scan = state.noise.last_scan or 0
   for _, name in ipairs(Rules.PLANET_ORDER) do
     local ss = state.surfaces[name]
     ss.stress = ss.stress or { warnings = {} }
     ss.stress.warnings = ss.stress.warnings or {}
-    ss.stats.infinite_refills = ss.stats.infinite_refills or 0
-    ss.stats.collapses = ss.stats.collapses or 0
-    ss.stats.collapses_held = ss.stats.collapses_held or 0
-    ss.stats.collapse_tiles = ss.stats.collapse_tiles or 0
+    ss.next_cover_id = ss.next_cover_id or 0
+    for _, covers in pairs(ss.covers or {}) do
+      for _, record in ipairs(covers) do
+        if not record.id then
+          ss.next_cover_id = ss.next_cover_id + 1
+          record.id = ss.next_cover_id
+        end
+      end
+    end
+    for key in pairs({
+      infinite_refills = true, collapses = true, collapses_held = true, collapse_tiles = true,
+      chests = true, serpent_caves = true, rooms = true, guards_spawned = true, guards_killed = true,
+      room_collapses = true, rumble_warnings = true, rumble_spawned = true, noise_waves = true,
+    }) do
+      ss.stats[key] = ss.stats[key] or 0
+    end
   end
   return true
+end
+
+local function assert_queue_index(state, field, key_of, due_required)
+  local queue = state.jobs[field]
+  local index = state.jobs[field .. "_index"]
+  assert(type(queue) == "table" and type(index) == "table", "Diggy 队列/索引错误：" .. field)
+  local seen = {}
+  for i, job in ipairs(queue) do
+    assert(job.run_id == state.run_id and type(job.surface_name) == "string", "Diggy 旧周目任务：" .. field .. ":" .. i)
+    assert(type(job.x) == "number" and type(job.y) == "number", "Diggy 任务坐标错误：" .. field .. ":" .. i)
+    if due_required then assert(type(job.due) == "number" and job.due >= 0, "Diggy 任务时刻错误：" .. field) end
+    local key = key_of(job)
+    assert(not seen[key], "Diggy 队列重复键：" .. field .. ":" .. key)
+    seen[key] = true
+    assert(index[key] == job, "Diggy 队列索引失配：" .. field .. ":" .. key)
+  end
+  for key, job in pairs(index) do
+    assert(seen[key] and job == index[key], "Diggy 孤立队列索引：" .. field .. ":" .. tostring(key))
+  end
 end
 
 function State.assert_valid(state)
   assert(type(state) == "table" and state.version == Rules.VERSION, "Diggy 状态版本错误")
   assert(type(state.run_id) == "number" and type(state.seed) == "number", "Diggy 周目或种子错误")
-  assert(type(state.surfaces) == "table" and type(state.jobs) == "table", "Diggy 状态缺少表面或队列")
+  assert(type(state.surfaces) == "table" and type(state.jobs) == "table" and type(state.rooms) == "table",
+    "Diggy 状态缺少表面/队列/房间表")
+  assert(type(state.noise) == "table" and type(state.noise.by_surface) == "table", "Diggy 噪音状态错误")
   for _, name in ipairs(Rules.PLANET_ORDER) do
-    local s = state.surfaces[name]
-    assert(s and s.name == name and type(s.opened) == "table" and type(s.covers) == "table", "Diggy 表面状态错误：" .. name)
+    local s = assert(state.surfaces[name], "Diggy 表面状态缺失：" .. name)
+    assert(s.name == name and type(s.opened) == "table" and type(s.covers) == "table"
+      and type(s.cover_units) == "table" and type(s.stats) == "table" and type(s.stress) == "table",
+      "Diggy 表面状态错误：" .. name)
+    assert(type(s.next_cover_id) == "number" and s.next_cover_id >= 0, "Diggy 覆盖物 ID 计数器错误：" .. name)
     assert(#s.infinite_sites == 1, "Diggy 无限矿点数量错误：" .. name)
     local site = s.infinite_sites[1]
     assert(type(site.x) == "number" and type(site.y) == "number" and type(site.name) == "string", "Diggy 无限矿点字段错误：" .. name)
-  end
-  for _, field in ipairs({ "digs", "restores", "stress_cells", "collapses" }) do
-    local queue = state.jobs[field]
-    assert(type(queue) == "table", "Diggy 队列错误：" .. field)
-    for i, job in ipairs(queue) do
-      assert(job.run_id == state.run_id and type(job.surface_name) == "string", "Diggy 旧周目任务：" .. field .. ":" .. i)
-      assert(type(job.x) == "number" and type(job.y) == "number", "Diggy 任务坐标错误：" .. field .. ":" .. i)
-      if field == "collapses" then assert(type(job.due) == "number" and job.due >= 0, "Diggy 塌方时刻错误") end
+    for ck, chunk in pairs(s.opened) do
+      assert(type(ck) == "string" and ck:match("^%-?%d+,%-?%d+$") and type(chunk) == "table",
+        "Diggy opened 分块键错误：" .. name .. ":" .. tostring(ck))
+      for key, flag in pairs(chunk) do
+        assert(type(key) == "string" and key:match("^%-?%d+,%-?%d+$") and flag == true,
+          "Diggy opened 局部格错误：" .. name)
+      end
     end
+    for key, covers in pairs(s.covers) do
+      assert(key:match("^%-?%d+,%-?%d+$") and type(covers) == "table" and #covers > 0,
+        "Diggy 覆盖物格键错误：" .. name)
+      for _, cover in ipairs(covers) do
+        assert(type(cover.id) == "number" and cover.id > 0 and cover.id <= s.next_cover_id,
+          "Diggy 覆盖物稳定 ID 错误")
+        assert(type(cover.name) == "string" and type(cover.px) == "number" and type(cover.py) == "number",
+          "Diggy 覆盖物记录字段错误")
+        if cover.restoring then
+          assert(cover.entity == nil, "Diggy 待恢复覆盖物仍持有实体")
+        else
+          assert(cover.entity and cover.entity.valid and cover.entity.name == cover.name,
+            "Diggy 覆盖物实体无效：" .. name .. ":" .. key)
+        end
+      end
+    end
+    for unit_key, tile_key in pairs(s.cover_units) do
+      assert(type(unit_key) == "string" and s.covers[tile_key], "Diggy 覆盖物单位索引孤立：" .. name)
+      local found = false
+      for _, cover in ipairs(s.covers[tile_key]) do
+        if tostring(cover.unit) == unit_key then found = true break end
+      end
+      assert(found, "Diggy 覆盖物单位索引未指向记录：" .. name .. ":" .. unit_key)
+    end
+    for _, field in ipairs({ "first_opens", "resources_created", "special_created", "infinite_created",
+      "infinite_refills", "collapses", "collapses_held", "collapse_tiles", "chests", "serpent_caves",
+      "rooms", "guards_spawned", "guards_killed", "room_collapses", "rumble_warnings", "rumble_spawned",
+      "noise_waves" }) do
+      assert(type(s.stats[field]) == "number", "Diggy 统计字段错误：" .. name .. ":" .. field)
+    end
+    assert(type(s.stress.warnings) == "table", "Diggy 应力告警表错误：" .. name)
+  end
+  local function tile_job_key(job) return job.surface_name .. ":" .. State.tile_key(job.x, job.y) end
+  local function cell_job_key(job) return job.surface_name .. ":" .. State.tile_key(job.x, job.y) end
+  assert_queue_index(state, "digs", tile_job_key, false)
+  assert_queue_index(state, "stress_cells", cell_job_key, false)
+  assert_queue_index(state, "collapses", cell_job_key, true)
+  assert_queue_index(state, "rumbles", cell_job_key, true)
+  for i, job in ipairs(state.jobs.restores) do
+    assert(job.run_id == state.run_id and type(job.surface_name) == "string", "Diggy 旧恢复任务:" .. i)
+    assert(type(job.x) == "number" and type(job.y) == "number" and type(job.cover_id) == "number",
+      "Diggy 恢复任务字段错误:" .. i)
+  end
+  for i, room in ipairs(state.rooms) do
+    assert(type(room.id) == "number" and type(room.surface_name) == "string" and type(room.kind) == "string"
+      and type(room.x) == "number" and type(room.y) == "number" and type(room.radius) == "number"
+      and type(room.guards) == "table", "Diggy 房间状态错误:" .. i)
+  end
+  for i, job in ipairs(state.jobs.room_collapses) do
+    assert(job.run_id == state.run_id and type(job.room_id) == "number" and type(job.due) == "number",
+      "Diggy 房间塌方任务错误:" .. i)
   end
   return true
 end
