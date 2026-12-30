@@ -1,12 +1,12 @@
 # 新增地图说明
 
-新增地图按 [场景世界建图技能](../.agents/skills/world-new-map/SKILL.md) 执行。`maps/init.lua` 的 `list` 是唯一注册入口。序号按当前最大编号和 order 顺延。当前有 01_expanse 和 02_danger_ore，下一张用 03，之后顺延。完整的「当前地图」介绍接入方式见技能内的场景页模板。
+新增地图按 [场景世界建图技能](../.agents/skills/world-new-map/SKILL.md) 执行。`maps/init.lua` 的 `list` 是唯一注册入口。序号按当前最大编号和 order 顺延。当前有 01_expanse、02_danger_ore 和 03_diggy，下一张用 04，之后顺延。完整的「当前地图」介绍接入方式见技能内的场景页模板。
 
 ## 按需声明本图差异
 
 建图前先问用户尚未明确的玩法参数。普通地图可省略下列设置。
 
-- 核安全默认开启，只有 `features.nuclear_safety = false` 才关闭。地图 1、2 已显式开启。保留原子弹科技和配方，框架负责退弹、拦截在飞核弹和反应堆受击降至 900℃。专属清场逻辑若用 `entity.die()`，在文件顶部加载 `local Safety = require("nuclear_safety")` 并在直接摧毁前调用 `Safety.cool(entity)`。无需专属 UI 或清理钩子。隔离验证用 `nuclear_check` 和 `tools/test_raid.ps1`。
+- 核安全默认开启，只有 `features.nuclear_safety = false` 才关闭。地图 1、2、3 已显式开启。保留原子弹科技和配方，框架负责退弹、拦截在飞核弹和反应堆受击降至 900℃。专属清场逻辑若用 `entity.die()`，在文件顶部加载 `local Safety = require("nuclear_safety")` 并在直接摧毁前调用 `Safety.cool(entity)`。无需专属 UI 或清理钩子。隔离验证用 `nuclear_check` 和 `tools/test_raid.ps1`。
 
 - 框架自动向首次进入本图的玩家显示地图编号（`order`）、名称（`name`）和 QQ 群邀请。每位玩家在同一存档内每张图仅收到一次。首次欢迎语自动在聊天栏和屏幕上方显示。地图介绍可在文件顶部加载 `local EntryNotice = require("ui.entry_notice")`，在 `on_enter` 调用 `EntryNotice.introduce("你已进入山脊工厂。")`，按实际图名和玩法改写。框架保留聊天记录，屏幕提示显示 300 刻（正常速度 5 秒），重置时自动清理。不要另发相同消息。
 - 可选 `initial_records = {victory = {ticks = 24368467, ids = {"示例甲", "示例乙"}}}` 为指定分类提供一条原档成绩。用时以 tick 保存，玩家按原贡献顺序排列。建档时导入一次，与新成绩按用时升序排列，占用正式名次，删除或清空后不再补回。没有旧成绩的地图省略此字段。
