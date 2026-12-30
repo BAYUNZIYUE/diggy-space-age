@@ -140,7 +140,7 @@ Stress.support_for = support_for
 local function is_open_tile(ss, surface, x, y)
   if not State.is_opened(ss, x, y) or State.cover_count(ss, x, y) > 0 then return false end
   local tile = surface.get_tile(x, y)
-  return tile.valid and tile.name ~= "out-of-map"
+  return tile.valid and tile.name ~= "out-of-map" and tile.name ~= "lava" and tile.name ~= "lava-hot"
 end
 
 local function cell_exists(ss, surface, cell_x, cell_y)

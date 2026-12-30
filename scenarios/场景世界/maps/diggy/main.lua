@@ -8,9 +8,13 @@ local Resources = require("maps.diggy.resources")
 local Stress = require("maps.diggy.stress")
 local Caverns = require("maps.diggy.caverns")
 local Threats = require("maps.diggy.threats")
+local Lava = require("maps.diggy.lava")
+local Demolishers = require("maps.diggy.demolishers")
 
 Frontier.add_first_open_hook(Caverns.on_first_open)
 Frontier.add_first_open_hook(Threats.on_first_open)
+Frontier.add_first_open_hook(Lava.on_first_open)
+Frontier.add_first_open_hook(Demolishers.on_first_open)
 
 local Main = {}
 
@@ -57,7 +61,9 @@ function Main.leave()
   end
   Stress.leave(state)
   Caverns.leave(state)
-  -- 后续 caverns/lava/demolishers 在这里清渲染与本地缓存；清图仍归框架。
+  Lava.leave(state)
+  Demolishers.leave(state)
+  -- 后续 focus/demolisher UI 在这里清渲染与本地缓存；清图仍归框架。
 end
 
 function Main.ensure_loaded()
@@ -80,7 +86,9 @@ Event.on_nth_tick(1, function()
   Stress.process()
   Caverns.process()
   Threats.process()
-  -- 后续挂点：lava/demolishers/focus。
+  Lava.process(state)
+  Demolishers.process(state)
+  -- 后续挂点：focus/victory。
 end)
 
 Event.on_load(function()

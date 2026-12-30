@@ -33,6 +33,15 @@ local function new_surface(name)
       rumble_warnings = 0,
       rumble_spawned = 0,
       noise_waves = 0,
+      lava_pools_created = 0,
+      lava_tiles_created = 0,
+      lava_waves = 0,
+      lava_restored = 0,
+      lava_restored_resources = 0,
+      lava_rescues = 0,
+      pump_rejections = 0,
+      demolisher_warnings = 0,
+      demolishers_awakened = 0,
     },
   }
 end
@@ -48,9 +57,12 @@ function State.new(run, seed)
       stress_cells = {}, stress_cells_index = {}, collapses = {}, collapses_index = {},
       room_collapses = {}, room_collapses_index = {},
       rumbles = {}, rumbles_index = {},
+      lava = {}, lava_index = {},
     },
     focus = {}, -- 后续主星选择的预留命名空间；当前不实现选择或任何加成。
-    rooms = {}, demolishers = {},
+    rooms = {},
+    lava = { pools = {}, next_id = 0, last_pump_scan = 0 },
+    demolishers = { entries = {}, next_id = 0, last_awaken = {}, last_guidance = -1 },
     noise = { last_scan = 0, by_surface = {} },
     victory = { last = {}, achieved = false },
     saved_settings = { surfaces = {} },
@@ -123,13 +135,22 @@ end
 function State.rebind(state)
   if not state then return false end
   state.jobs = state.jobs or {}
-  for _, field in ipairs({ "digs", "restores", "stress_cells", "collapses", "room_collapses", "rumbles" }) do
+  for _, field in ipairs({ "digs", "restores", "stress_cells", "collapses", "room_collapses", "rumbles", "lava" }) do
     state.jobs[field] = state.jobs[field] or {}
     state.jobs[field .. "_index"] = state.jobs[field .. "_index"] or {}
   end
   state.jobs.respawns, state.jobs.respawns_index = nil, nil
   state.jobs.rumbles_index = state.jobs.rumbles_index or {}
   state.rooms = state.rooms or {}
+  state.lava = state.lava or {}
+  state.lava.pools = state.lava.pools or {}
+  state.lava.next_id = state.lava.next_id or 0
+  state.lava.last_pump_scan = state.lava.last_pump_scan or 0
+  state.demolishers = state.demolishers or {}
+  state.demolishers.entries = state.demolishers.entries or {}
+  state.demolishers.next_id = state.demolishers.next_id or 0
+  state.demolishers.last_awaken = state.demolishers.last_awaken or {}
+  state.demolishers.last_guidance = state.demolishers.last_guidance or -1
   state.noise = state.noise or {}
   state.noise.by_surface = state.noise.by_surface or {}
   state.noise.last_scan = state.noise.last_scan or 0
@@ -150,6 +171,9 @@ function State.rebind(state)
       infinite_refills = true, collapses = true, collapses_held = true, collapse_tiles = true,
       chests = true, serpent_caves = true, rooms = true, guards_spawned = true, guards_killed = true,
       room_collapses = true, rumble_warnings = true, rumble_spawned = true, noise_waves = true,
+      lava_pools_created = true, lava_tiles_created = true, lava_waves = true, lava_restored = true,
+      lava_restored_resources = true, lava_rescues = true, pump_rejections = true,
+      demolisher_warnings = true, demolishers_awakened = true,
     }) do
       ss.stats[key] = ss.stats[key] or 0
     end
@@ -226,10 +250,34 @@ function State.assert_valid(state)
     for _, field in ipairs({ "first_opens", "resources_created", "special_created", "infinite_created",
       "infinite_refills", "collapses", "collapses_held", "collapse_tiles", "chests", "serpent_caves",
       "rooms", "guards_spawned", "guards_killed", "room_collapses", "rumble_warnings", "rumble_spawned",
-      "noise_waves" }) do
+      "noise_waves", "lava_pools_created", "lava_tiles_created", "lava_waves", "lava_restored",
+      "lava_restored_resources", "lava_rescues", "pump_rejections", "demolisher_warnings",
+      "demolishers_awakened" }) do
       assert(type(s.stats[field]) == "number", "Diggy 统计字段错误：" .. name .. ":" .. field)
     end
     assert(type(s.stress.warnings) == "table", "Diggy 应力告警表错误：" .. name)
+  end
+  assert(type(state.lava) == "table" and type(state.lava.pools) == "table", "Diggy 熔岩状态错误")
+  for id, pool in pairs(state.lava.pools) do
+    assert(type(id) == "number" and pool.id == id and type(pool.surface_name) == "string", "Diggy 熔岩池索引错误")
+    assert(type(pool.x) == "number" and type(pool.y) == "number" and type(pool.tiles) == "table"
+      and type(pool.order) == "table" and type(pool.expanding) == "boolean", "Diggy 熔岩池字段错误")
+    for key, tile in pairs(pool.tiles) do
+      assert(type(key) == "string" and key:match("^%-?%d+,%-?%d+$") and type(tile.floor) == "string"
+        and type(tile.x) == "number" and type(tile.y) == "number", "Diggy 熔岩格记录错误")
+      if tile.resource then
+        assert(type(tile.resource.name) == "string" and type(tile.resource.amount) == "number",
+          "Diggy 熔岩原矿记录错误")
+      end
+    end
+  end
+  assert(type(state.demolishers) == "table" and type(state.demolishers.entries) == "table"
+    and type(state.demolishers.last_awaken) == "table", "Diggy 撼地虫状态错误")
+  for id, entry in pairs(state.demolishers.entries) do
+    assert(type(id) == "number" and entry.id == id and type(entry.status) == "string", "Diggy 撼地虫索引错误")
+    assert(type(entry.tier) == "string" and type(entry.x) == "number" and type(entry.y) == "number"
+      and type(entry.chunks) == "table" and #entry.chunks == 9, "Diggy 撼地虫字段/home 错误")
+    if entry.status == "warning" then assert(type(entry.due) == "number", "Diggy 撼地虫预警时刻错误") end
   end
   local function tile_job_key(job) return job.surface_name .. ":" .. State.tile_key(job.x, job.y) end
   local function cell_job_key(job) return job.surface_name .. ":" .. State.tile_key(job.x, job.y) end
@@ -237,6 +285,7 @@ function State.assert_valid(state)
   assert_queue_index(state, "stress_cells", cell_job_key, false)
   assert_queue_index(state, "collapses", cell_job_key, true)
   assert_queue_index(state, "rumbles", cell_job_key, true)
+  assert_queue_index(state, "lava", tile_job_key, true)
   for i, job in ipairs(state.jobs.restores) do
     assert(job.run_id == state.run_id and type(job.surface_name) == "string", "Diggy 旧恢复任务:" .. i)
     assert(type(job.x) == "number" and type(job.y) == "number" and type(job.cover_id) == "number",

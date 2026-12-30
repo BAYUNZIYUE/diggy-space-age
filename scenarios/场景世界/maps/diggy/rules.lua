@@ -211,4 +211,37 @@ Rules.THREATS = {
   MODULE_SPEED = { ["speed-module"] = 0.2, ["speed-module-2"] = 0.35, ["speed-module-3"] = 0.5 },
 }
 
+-- §2.8 Vulcanus 有限熔岩池。每圈新增 8～12 格，停止后 10 分钟冷却恢复。
+Rules.LAVA = {
+  POOL_MIN_DEPTH = 30,
+  POOL_CHANCE = 0.006,
+  INITIAL_RADIUS = 1,
+  WARN_TICKS = 3 * 60,
+  WAVE_INTERVAL = 30,
+  WAVE_MIN = 8,
+  WAVE_MAX = 12,
+  COOLDOWN_TICKS = 10 * 60 * 60,
+  PUMP_SCAN_INTERVAL = 30,
+  TILES = { lava = true, ["lava-hot"] = true },
+}
+
+-- §2.8 Vulcanus 撼地虫：地块连通/通道、3×3 固定 home 与 speaker 引导。
+Rules.DEMOLISHER = {
+  MIN_DEPTH = 64,
+  MIN_AREA = 256,
+  MIN_CHANNEL = 12,
+  SPACING = 128,
+  MARKET_EXCLUSION = 96,
+  AWAKEN_CHANCE = 0.004,
+  WARNING_TICKS = 5 * 60,
+  AWAKEN_COOLDOWN = 90 * 60,
+  HOME_CHUNK_RADIUS = 1,
+  CHAMBER_RADIUS = 8,
+  MEDIUM_DEPTH = 300,
+  BIG_DEPTH = 800,
+  SPEAKER_RANGE = 96,
+  ROCK_RANGE = 32,
+  GUIDANCE_INTERVAL = 30,
+}
+
 return Rules

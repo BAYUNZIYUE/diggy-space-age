@@ -12,6 +12,9 @@ local Resources = require("maps.diggy.resources")
 local Stress = require("maps.diggy.stress")
 local Caverns = require("maps.diggy.caverns")
 local Threats = require("maps.diggy.threats")
+local Lava = require("maps.diggy.lava")
+local Demolishers = require("maps.diggy.demolishers")
+local Safety = require("nuclear_safety")
 
 local stage = 0
 local run_before = 0
@@ -931,6 +934,230 @@ local function check_caverns_threats_results(probe)
   logf("宝箱分档/蛇形洞去重/守卫15秒稀疏塌方/绿洲永久稳定/噪音冷却与大基地增强/5秒震动刷怪且不加 evolution 通过")
 end
 
+local function open_rect_zone(state, surface, x0, x1, y0, y1)
+  local ss = state.surfaces[surface.name]
+  for y = y0, y1 do
+    for x = x0, x1 do
+      Generator.ensure_generated_at(surface, x, y)
+      surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, x, y), position = { x, y } } }, true, false)
+      State.mark_opened(ss, x, y)
+    end
+  end
+end
+
+local function check_vulcanus_features(player)
+  local state = assert(State.active(false))
+  local surface = game.surfaces.vulcanus
+  local ss = state.surfaces.vulcanus
+
+  -- 唤醒几何：小空间、细长通道不满足；24×14 开放矩形满足 256 格且最窄 12。
+  open_rect_zone(state, surface, 90, 99, 90, 99)
+  open_rect_zone(state, surface, 179, 181, 55, 144)
+  surface.request_to_generate_chunks({ 6 * 32 + 16, 3 * 32 + 16 }, 1)
+  surface.force_generate_chunk_requests()
+  Generator.prepare_early_chunks(surface)
+  open_rect_zone(state, surface, 190, 209, 93, 106)
+  local small = Demolishers.measure_region(state, surface, 94, 94)
+  assert(Demolishers.tier_for(64, 0) == "small" and Demolishers.tier_for(300, 0) == "medium"
+    and Demolishers.tier_for(800, 0) == "big", "撼地虫深度档位不是 64/300/800")
+  assert(Rules.DEMOLISHER.AWAKEN_CHANCE == 0.004, "撼地虫首开唤醒概率不是 0.4%")
+  assert(small.area < Rules.DEMOLISHER.MIN_AREA and not small.ok, "小空间错误满足唤醒面积")
+  local thin = Demolishers.measure_region(state, surface, 180, 100)
+  assert(thin.area >= 256 and thin.width < 12 and not thin.ok, "窄通道未被最窄 12 格条件拒绝")
+  local wide = Demolishers.measure_region(state, surface, 200, 100)
+  assert(wide.area >= 256 and wide.width >= 12 and wide.ok, "20×14 开放区不满足唤醒条件")
+  assert(not Demolishers.can_wake(state, surface, 94, 94), "小空间不应可唤醒")
+  assert(not Demolishers.can_wake(state, surface, 180, 100), "窄通道不应可唤醒")
+  assert(Demolishers.can_wake(state, surface, 200, 100), "满足几何/home 的 Vulcanus 区域不可唤醒")
+  local warning = assert(Demolishers.begin_warning(state, surface, 200, 100), "无法进入 5 秒预警")
+  assert(warning.status == "warning" and warning.due == game.tick + Rules.DEMOLISHER.WARNING_TICKS,
+    "撼地虫预警不是 5 秒")
+  assert(state.demolishers.last_awaken.vulcanus == game.tick, "本星唤醒冷却起点未记录")
+  warning.due = game.tick
+  Demolishers.process(state, true)
+  local entry = assert(state.demolishers.entries[warning.id], "预警到期未形成撼地虫条目")
+  assert(entry.status == "active" and entry.unit and entry.unit.valid, "预警到期未创建真实 segmented unit")
+  assert(entry.unit.prototype.name == "small-demolisher", "深度 64～300 未生成 small-demolisher")
+  assert(entry.territory and entry.territory.valid and #entry.territory.get_chunks() == 9,
+    "home 不是固定 3×3 区块")
+  local home_seen = {}
+  for _, chunk in ipairs(entry.territory.get_chunks()) do
+    local dx, dy = chunk.x - math.floor(entry.x / 32), chunk.y - math.floor(entry.y / 32)
+    assert(math.abs(dx) <= 1 and math.abs(dy) <= 1, "home 区块越出 3×3")
+    home_seen[chunk.x .. "," .. chunk.y] = true
+  end
+  assert(table_size(home_seen) == 9, "home 区块不唯一")
+  assert(State.is_opened(ss, 200, 92) and surface.get_tile(200, 92).name ~= "out-of-map",
+    "半径约 8 的腔室未开出")
+
+  -- 布置震源与两件岩石；验证 30 tick 引导选择、毁岩换目标、毁震源恢复巡逻。
+  assert(Frontier.make_wall(surface, 211, 99), "引导岩石 1 创建失败")
+  assert(Frontier.make_wall(surface, 212, 100), "引导岩石 2 创建失败")
+  assert(Frontier.make_wall(surface, 211, 101), "引导岩石 3 创建失败")
+  Frontier.open_carved_tile(state, surface, 210, 100)
+  local speaker = assert(surface.create_entity {
+    name = "programmable-speaker", position = { x = 210.5, y = 100.5 }, force = player.force,
+  }, "无法创建 programmable-speaker 震源")
+  assert(Demolishers.process_guidance(state, true) >= 1, "speaker 未产生引导目标")
+  local target1 = entry.target
+  assert(target1 and target1.valid, "撼地虫无 AI 目标")
+  local ai1 = entry.unit.get_ai_state()
+  assert(ai1 and ai1.target and ai1.target.valid and ai1.target.name == target1.name
+    and math.abs(ai1.target.position.x - target1.position.x) < 0.01
+    and math.abs(ai1.target.position.y - target1.position.y) < 0.01,
+    "set_ai_state 目标未写入撼地虫")
+  assert(Demolishers.in_home(entry, math.floor(target1.position.x), math.floor(target1.position.y)),
+    "引导目标跳出 home")
+  assert(target1.die(player.force, player.character), "无法销毁首个引导岩石")
+  Demolishers.process_guidance(state, true)
+  local target2 = entry.target
+  assert(target2 and target2.valid, "岩石毁后未选择下一目标")
+  assert(target2 ~= target1, "岩石毁后仍指向旧目标")
+  assert(Demolishers.in_home(entry, math.floor(target2.position.x), math.floor(target2.position.y)),
+    "替换目标跳出 home")
+  speaker.destroy()
+  Demolishers.process_guidance(state, true)
+  assert(entry.target == nil, "震源被毁后仍保留目标")
+  local ai_after = entry.unit.get_ai_state()
+  assert(entry.unit.valid and ai_after and ai_after.target == nil, "震源被毁未恢复巡逻：" .. serpent.line(ai_after))
+
+  -- 死亡：control 击杀奖励只结算一次，Dev 模块不重复发币并清除 home。
+  local territory = entry.territory
+  local coin_before = player.get_item_count("coin")
+  entry.unit.die(player.force, player.character)
+  assert(entry.status == "dead" and entry.unit == nil and entry.target == nil, "撼地虫死亡状态未清理")
+  assert(player.get_item_count("coin") == coin_before + 1000, "撼地虫击杀金币未且仅结算一次 1000")
+  Demolishers.cleanup_dead(state)
+  assert(not territory.valid and entry.territory == nil, "撼地虫死亡后 3×3 领地未清理")
+
+  -- 熔岩池：构造 24×24 开放区，布置工程墙/水/前沿岩石阻挡。
+  open_rect_zone(state, surface, 110, 133, 300, 323)
+  surface.set_tiles({ { name = "water", position = { x = 121, y = 313 } } }, true)
+  local blocking_wall = assert(surface.create_entity {
+    name = "stone-wall", position = { x = 124.5, y = 311.5 }, force = player.force,
+  }, "熔岩阻挡石墙创建失败")
+  assert(Frontier.make_wall(surface, 119, 311, true), "熔岩阻挡岩石创建失败")
+  local pool_count_before = ss.stats.lava_pools_created
+  local pool = assert(Lava.start_pool(state, surface, 121, 311), "Vulcanus 熔岩噪声池未形成")
+  assert(ss.stats.lava_pools_created == pool_count_before + 1, "熔岩池创建统计错误")
+  assert(pool.active and pool.expanding and #pool.order >= 9, "初始熔岩池体未揭示")
+  assert(surface.get_tile(121, 311).name == "lava-hot" and surface.get_tile(120, 311).name == "lava",
+    "初始池体未写 lava/lava-hot")
+  local wave_job = assert(state.jobs.lava_index["vulcanus:" .. State.tile_key(121, 311)], "缺少 3 秒预警任务")
+  assert(wave_job.due == game.tick + Rules.LAVA.WARN_TICKS and wave_job.phase == "warn",
+    "熔岩预警不是 3 秒")
+  assert(#pool.warning_renders > 0, "邻接可流地板缺少文字预警")
+
+  local candidates = Lava.candidates(state, surface, pool)
+  assert(#candidates >= 8, "熔岩池周边没有足够可流地板")
+  local target = candidates[1]
+  local rescue_target = candidates[2]
+  local reactor = assert(surface.create_entity {
+    name = "nuclear-reactor", position = { x = target.x + 0.5, y = target.y + 0.5 }, force = player.force,
+  }, "熔岩热反应堆创建失败")
+  reactor.temperature = 1000
+  local original_ore = assert(surface.create_entity {
+    name = "iron-ore", position = { x = target.x + 0.5, y = target.y + 0.5 }, amount = 1000, force = "neutral",
+  }, "熔岩原矿创建失败")
+  local saved_surface = player.character.surface
+  local saved_pos = { x = player.character.position.x, y = player.character.position.y }
+  assert(player.character.teleport({ x = rescue_target.x + 0.5, y = rescue_target.y + 0.5 }, surface),
+    "无法把角色放到熔岩目标格")
+  local original_cool = Safety.cool
+  local cooled_temperature
+  Safety.cool = function(entity)
+    if entity and entity.valid and entity.type == "reactor" then cooled_temperature = entity.temperature end
+    return original_cool(entity)
+  end
+  local before_wave_tiles = ss.stats.lava_tiles_created
+  local order_before = {}
+  for i, key in ipairs(pool.order) do order_before[i] = key end
+  wave_job.due = game.tick
+  Lava.process(state, true)
+  Safety.cool = original_cool
+  assert(cooled_temperature == 1000 and pool.cooled_reactors == 1, "铺熔岩前未对热反应堆执行 nuclear_safety.cool")
+  assert(not reactor.valid, "熔岩未覆盖热反应堆")
+  local new_tiles = ss.stats.lava_tiles_created - before_wave_tiles
+  assert(new_tiles >= 8 and new_tiles <= 12, "熔岩单圈新增不是 8～12 格：" .. new_tiles)
+  assert(surface.get_tile(target.x, target.y).name == "lava", "目标格未变为 lava")
+  local char_tile = surface.get_tile(math.floor(player.character.position.x), math.floor(player.character.position.y))
+  assert(char_tile.name ~= "lava" and char_tile.name ~= "lava-hot" and ss.stats.lava_rescues >= 1,
+    "岸边/熔岩角色未被传到安全干地")
+  assert(player.character.teleport(saved_pos, saved_surface), "无法复原测试角色位置")
+  assert(blocking_wall.valid and surface.get_tile(124, 311).name ~= "lava", "石墙未阻挡熔岩")
+  assert(surface.get_tile(121, 313).name == "water", "水体未阻挡熔岩")
+  assert(State.cover_count(ss, 119, 311) > 0 and surface.get_tile(119, 311).name ~= "lava", "前沿岩石未阻挡熔岩")
+  local next_job = assert(state.jobs.lava_index["vulcanus:" .. State.tile_key(121, 311)], "30 tick 下一圈队列缺失")
+  assert(next_job.due == game.tick + Rules.LAVA.WAVE_INTERVAL and next_job.phase == "expand",
+    "熔岩下一圈不是 30 tick")
+
+  -- 邻接熔岩的 offshore-pump：玩家事件拒绝并退还；周期检查也清除并退款。
+  local pump_spots = {}
+  for y = 300, 323 do
+    for x = 110, 133 do
+      local t = surface.get_tile(x, y)
+      if t.valid and t.name ~= "lava" and t.name ~= "lava-hot" and t.name ~= "water"
+        and State.cover_count(ss, x, y) == 0 and #pump_spots < 2 then
+        local neighbor_lava = false
+        for dy = -1, 1 do
+          for dx = -1, 1 do
+            local nt = surface.get_tile(x + dx, y + dy)
+            if nt.valid and (nt.name == "lava" or nt.name == "lava-hot") then neighbor_lava = true end
+          end
+        end
+        if neighbor_lava and surface.can_place_entity {
+          name = "offshore-pump", position = { x = x + 0.5, y = y + 0.5 }, force = player.force,
+        } then
+          pump_spots[#pump_spots + 1] = { x = x, y = y }
+        end
+      end
+    end
+  end
+  assert(#pump_spots >= 2, "找不到邻接熔岩的泵测试落点")
+  local pump_count = player.get_item_count("offshore-pump")
+  local pump1 = assert(surface.create_entity {
+    name = "offshore-pump", position = { x = pump_spots[1].x + 0.5, y = pump_spots[1].y + 0.5 }, force = player.force,
+  }, "无法创建测试熔岩泵")
+  local built_event = defines.events.on_built_entity
+  script.get_event_handler(built_event) {
+    name = built_event, tick = game.tick, entity = pump1, player_index = player.index,
+  }
+  assert(not pump1.valid and player.get_item_count("offshore-pump") == pump_count + 1,
+    "邻接熔岩的 offshore-pump 未被拒绝并退还")
+  local rejections = ss.stats.pump_rejections
+  assert(surface.create_entity {
+    name = "offshore-pump", position = { x = pump_spots[2].x + 0.5, y = pump_spots[2].y + 0.5 }, force = player.force,
+  }, "无法创建周期检查熔岩泵")
+  Lava.forbid_pumps(state, surface)
+  assert(ss.stats.pump_rejections == rejections + 1, "周期熔岩泵检查未移除/退款")
+
+  -- 停止扩散 10 分钟后冷却，逆序恢复原地板并返还 50% 原矿。
+  Lava.stop_pool(state, surface, pool)
+  assert(not pool.expanding and pool.cooldown_due == game.tick + Rules.LAVA.COOLDOWN_TICKS,
+    "熔岩停止后冷却不是 10 分钟")
+  local saved_floors = {}
+  for key, t in pairs(pool.tiles) do saved_floors[key] = { x = t.x, y = t.y, floor = t.floor } end
+  local tile_count = #pool.order
+  pool.cooldown_due = game.tick
+  Lava.process(state, true)
+  assert(pool.restored and not pool.active and #pool.order == tile_count, "熔岩冷却后未恢复")
+  assert(#pool.restored_order == tile_count, "熔岩恢复顺序记录长度错误")
+  for i, key in ipairs(pool.order) do
+    assert(pool.restored_order[i] == pool.order[#pool.order - i + 1], "熔岩未按逆序恢复")
+  end
+  for _, t in pairs(saved_floors) do
+    assert(surface.get_tile(t.x, t.y).name == t.floor, "熔岩恢复后的地板与原地板不一致")
+  end
+  local restored_ore = surface.find_entity("iron-ore", { x = target.x + 0.5, y = target.y + 0.5 })
+  assert(restored_ore and restored_ore.amount == 500, "熔岩恢复未返还 50% 原矿")
+  assert(not original_ore.valid, "旧矿实体不应仍在")
+  assert(ss.stats.lava_restored_resources >= 1 and ss.stats.lava_restored >= tile_count,
+    "熔岩恢复统计错误")
+  State.assert_valid(state)
+  logf("熔岩 3 秒预警/单圈 8～12/墙水岩阻挡/角色转移/热堆 cool/pump 退款/10 分钟逆序恢复与 50% 原矿通过")
+  logf("撼地虫最小空间与窄通道拒绝/256 格且宽 12 唤醒/5 秒预警/固定 3×3 home/speaker 引导换目标与巡逻/死亡单次奖励清理通过")
+end
+
 local function run_diggy_checks(player)
   check_caves_and_markets()
   check_idempotent_load_and_resources()
@@ -941,6 +1168,7 @@ local function run_diggy_checks(player)
   check_charted_chunks(player)
   check_infinite_resources()
   e_probe = check_caverns_and_threats(player)
+  check_vulcanus_features(player)
   stress_probe = check_stress_actual(player)
   logf("storage 可序列化检查通过（M3 房间/刷怪/噪音与应力异步用例随后复核）")
 end
@@ -961,8 +1189,10 @@ local function check_new_run()
   local state = assert(State.active(false))
   assert(storage.run.id == run_before + 1 and state.run_id == storage.run.id, "同图重开 run_id 未恰增 1")
   assert(#state.jobs.digs == 0 and #state.jobs.collapses == 0 and #state.jobs.restores == 0
-    and #state.jobs.room_collapses == 0 and #state.jobs.rumbles == 0,
-    "同图重开残留旧挖掘/塌方/恢复/房间/刷怪任务")
+    and #state.jobs.room_collapses == 0 and #state.jobs.rumbles == 0 and #state.jobs.lava == 0,
+    "同图重开残留旧挖掘/塌方/恢复/房间/刷怪/熔岩任务")
+  assert(next(state.lava.pools) == nil and next(state.demolishers.entries) == nil,
+    "同图重开残留旧熔岩池或撼地虫")
   for _, job in ipairs(state.jobs.stress_cells) do
     assert(job.run_id == state.run_id, "同图重开残留旧周目应力任务")
   end
