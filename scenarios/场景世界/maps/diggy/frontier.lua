@@ -430,4 +430,46 @@ Event.add(defines.events.on_robot_mined_entity, function(event)
   -- 不调用 dig_tile、不登记 opened；机器人永远不是常规挖矿路径。
 end)
 
+-- §6.2 Lean 对齐用纯函数：给定 opened/newly_opened 列表，返回按 (x,y) 字典序的完整前沿写入列表。
+function Frontier.canonical_frontier(opened, newly_opened)
+  local is_open = {}
+  for _, point in ipairs(opened or {}) do
+    is_open[tostring(point[1]) .. "," .. tostring(point[2])] = true
+  end
+  local out = {}
+  local function add(x, y)
+    if not is_open[tostring(x) .. "," .. tostring(y)] then
+      out[#out + 1] = { x, y }
+    end
+  end
+  for _, q in ipairs(newly_opened or {}) do
+    local x, y = q[1], q[2]
+    add(x + 1, y); add(x - 1, y); add(x, y + 1); add(x, y - 1)
+    add(x + 2, y); add(x - 2, y); add(x, y + 2); add(x, y - 2)
+    add(x + 1, y + 1); add(x + 1, y - 1); add(x - 1, y + 1); add(x - 1, y - 1)
+  end
+  table.sort(out, function(a, b)
+    if a[1] ~= b[1] then return a[1] < b[1] end
+    return a[2] < b[2]
+  end)
+  return out
+end
+
+-- §6.2 Lean 对齐用纯函数：首开状态机（新点置前登记，已开点幂等不奖励）。
+function Frontier.first_open_pure(state, point)
+  local function contains(list, target)
+    for _, item in ipairs(list or {}) do
+      if item[1] == target[1] and item[2] == target[2] then return true end
+    end
+    return false
+  end
+  if contains(state.opened, point) then
+    return { opened = state.opened, awarded = state.awarded }, false
+  end
+  local opened, awarded = { point }, { point }
+  for _, item in ipairs(state.opened or {}) do opened[#opened + 1] = item end
+  for _, item in ipairs(state.awarded or {}) do awarded[#awarded + 1] = item end
+  return { opened = opened, awarded = awarded }, true
+end
+
 return Frontier

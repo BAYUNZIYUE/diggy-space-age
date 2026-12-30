@@ -18,17 +18,19 @@ end
 
 local function build_mask(radius)
   local mask = { radius = radius, weights = {}, points = 0, sum = 0 }
-  local r2 = (radius + 0.2) ^ 2
+  -- 与 Lean Kernel.lean 完全相同的整数比较：25*r^2=(5R+1)^2，避免浮点边界歧义。
+  local scaled = 5 * radius + 1
+  local scaled_squared = scaled * scaled
   for x = -radius, radius do
     mask.weights[x] = {}
     for y = -radius, radius do
       local d2 = x * x + y * y
       local weight = 0
-      if d2 <= r2 / 9 then
+      if 225 * d2 <= scaled_squared then
         weight = 4
-      elseif d2 <= 4 * r2 / 9 then
+      elseif 225 * d2 <= 4 * scaled_squared then
         weight = 3
-      elseif d2 <= r2 then
+      elseif 25 * d2 <= scaled_squared then
         weight = 2
       end
       if weight > 0 then
@@ -53,7 +55,10 @@ local function build_kernel(mask)
           sum = sum + weight_at(mask, ox - a, oy - b)
         end
       end
-      local micro = math.floor(C.MICRO * sum / (4 * mask.sum) + 0.5)
+      -- 与 Lean kernelMicro 一致：floor((1e6*cellWeight + 2*W) / (4*W))。
+      local numerator = C.MICRO * sum + 2 * mask.sum
+      local denominator = 4 * mask.sum
+      local micro = (numerator - numerator % denominator) / denominator
       if micro > 0 then row[oy] = micro end
     end
     if next(row) then kernel[ox] = row end

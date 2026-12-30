@@ -138,44 +138,46 @@ end
 
 function State.rebind(state)
   if not state then return false end
-  state.jobs = state.jobs or {}
-  for _, field in ipairs({ "digs", "restores", "stress_cells", "collapses", "room_collapses", "rumbles", "lava" }) do
-    state.jobs[field] = state.jobs[field] or {}
-    state.jobs[field .. "_index"] = state.jobs[field .. "_index"] or {}
+  -- 只在字段确实缺失时补齐；on_load 严格检查 storage 不被改写，已规范化状态必须零写入。
+  if state.jobs == nil then state.jobs = {} end
+  for _, field in ipairs({ "digs", "stress_cells", "collapses", "room_collapses", "rumbles", "lava" }) do
+    if state.jobs[field] == nil then state.jobs[field] = {} end
+    if state.jobs[field .. "_index"] == nil then state.jobs[field .. "_index"] = {} end
   end
-  state.jobs.respawns, state.jobs.respawns_index = nil, nil
-  state.jobs.rumbles_index = state.jobs.rumbles_index or {}
-  state.rooms = state.rooms or {}
-  state.lava = state.lava or {}
-  state.lava.pools = state.lava.pools or {}
-  state.lava.next_id = state.lava.next_id or 0
-  state.lava.last_pump_scan = state.lava.last_pump_scan or 0
-  state.demolishers = state.demolishers or {}
-  state.demolishers.entries = state.demolishers.entries or {}
-  state.demolishers.next_id = state.demolishers.next_id or 0
-  state.demolishers.last_awaken = state.demolishers.last_awaken or {}
-  state.demolishers.last_guidance = state.demolishers.last_guidance or -1
-  state.victory = state.victory or { last = {}, achieved = false }
-  state.victory.last = state.victory.last or {}
-  state.victory.achieved = state.victory.achieved == true
-  state.victory.ready = state.victory.ready == true
-  state.victory.anomalies = state.victory.anomalies or 0
-  state.victory.last_tick = state.victory.last_tick or -1
+  if state.jobs.restores == nil then state.jobs.restores = {} end
+  if state.jobs.respawns ~= nil then state.jobs.respawns = nil end
+  if state.jobs.respawns_index ~= nil then state.jobs.respawns_index = nil end
+  if state.rooms == nil then state.rooms = {} end
+  if state.lava == nil then state.lava = {} end
+  if state.lava.pools == nil then state.lava.pools = {} end
+  if state.lava.next_id == nil then state.lava.next_id = 0 end
+  if state.lava.last_pump_scan == nil then state.lava.last_pump_scan = 0 end
+  if state.demolishers == nil then state.demolishers = {} end
+  if state.demolishers.entries == nil then state.demolishers.entries = {} end
+  if state.demolishers.next_id == nil then state.demolishers.next_id = 0 end
+  if state.demolishers.last_awaken == nil then state.demolishers.last_awaken = {} end
+  if state.demolishers.last_guidance == nil then state.demolishers.last_guidance = -1 end
+  if state.victory == nil then state.victory = { last = {}, achieved = false } end
+  if state.victory.last == nil then state.victory.last = {} end
+  if type(state.victory.achieved) ~= "boolean" then state.victory.achieved = false end
+  if type(state.victory.ready) ~= "boolean" then state.victory.ready = false end
+  if state.victory.anomalies == nil then state.victory.anomalies = 0 end
+  if state.victory.last_tick == nil then state.victory.last_tick = -1 end
   for _, entry in ipairs(Rules.VICTORY.ITEMS) do
-    state.victory.last[entry.pack] = state.victory.last[entry.pack] or 0
+    if state.victory.last[entry.pack] == nil then state.victory.last[entry.pack] = 0 end
   end
-  state.prune_pending = state.prune_pending == true
+  if type(state.prune_pending) ~= "boolean" then state.prune_pending = false end
   for _, room in ipairs(state.rooms) do
     if room.stable == nil then room.stable = room.kind == "oasis" end
   end
-  state.noise = state.noise or {}
-  state.noise.by_surface = state.noise.by_surface or {}
-  state.noise.last_scan = state.noise.last_scan or 0
+  if state.noise == nil then state.noise = {} end
+  if state.noise.by_surface == nil then state.noise.by_surface = {} end
+  if state.noise.last_scan == nil then state.noise.last_scan = 0 end
   for _, name in ipairs(Rules.PLANET_ORDER) do
     local ss = state.surfaces[name]
-    ss.stress = ss.stress or { warnings = {} }
-    ss.stress.warnings = ss.stress.warnings or {}
-    ss.next_cover_id = ss.next_cover_id or 0
+    if ss.stress == nil then ss.stress = { warnings = {} } end
+    if ss.stress.warnings == nil then ss.stress.warnings = {} end
+    if ss.next_cover_id == nil then ss.next_cover_id = 0 end
     for _, covers in pairs(ss.covers or {}) do
       for _, record in ipairs(covers) do
         if not record.id then
@@ -192,7 +194,7 @@ function State.rebind(state)
       lava_restored_resources = true, lava_rescues = true, pump_rejections = true,
       demolisher_warnings = true, demolishers_awakened = true,
     }) do
-      ss.stats[key] = ss.stats[key] or 0
+      if ss.stats[key] == nil then ss.stats[key] = 0 end
     end
   end
   return true

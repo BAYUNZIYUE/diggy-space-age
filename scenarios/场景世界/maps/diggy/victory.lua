@@ -44,6 +44,18 @@ function Victory.evaluate(values)
   return { rows = rows, total = total, total_target = total_target, ready = ready, missing = missing }
 end
 
+--- §6.2 Lean 对齐用纯函数：一次通关门控检查（七项达标且未静音且未完成才使 achieveCount+1）。
+function Victory.simulate_check(values, muted, completed, achieve_count)
+  local eval = Victory.evaluate(values)
+  local ready = eval.ready and not muted
+  completed = completed == true
+  achieve_count = achieve_count or 0
+  if ready and not completed then
+    return { ready = ready, completed = true, achieve_count = achieve_count + 1 }
+  end
+  return { ready = ready, completed = completed, achieve_count = achieve_count }
+end
+
 --- 从所有有效表面（含太空平台表面）读取 output_count；阶段 A 已验证 output=实际消耗。
 function Victory.collect_values()
   local values = {}

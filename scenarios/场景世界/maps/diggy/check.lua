@@ -1,4 +1,15 @@
 -- Diggy M1 专项测试，仅由 --test-arg diggy_check 加载。
+-- M7 收尾验证命令（均只在 /tmp/opencode/diggy-qa 隔离副本运行）：
+--   1) 向量对齐：diggy_check 开头输出 1187 行 [diggy-vector] {...}；
+--      python3 proofs/diggy/tools/compare_vectors.py <diggy-check.log>
+--      实测 exit 0，[diggy-vector-compare] OK: 1187 lines match .../vectors.jsonl。
+--   2) 存档重载：python3 proofs/diggy/tools/reload_verify.py --factorio "$F" --config "$QA/config.ini"
+--      --scenario world151clean --runtime "$QA/runtime" --logs "$QA"
+--      先由无头服务器 game.server_save("diggy-m7-reload") 产出存档，再 --test-save + --test-arg diggy_reload_check；
+--      实测 exit 0，load-snapshot ok / victory reload ... ok / dig reload queued-once ok / tasks reload ok / 全部通过 / Test passed。
+--   3) 性能：--test-arg diggy_perf_check --test-ticks 7200 后用
+--      python3 proofs/diggy/tools/summarize_perf.py <diggy-perf.log> 汇总每 tick 队列与墙钟耗时。
+--      实测 exit 0，跨 512/2048 连续开凿、1024 格/4 chunk 队列按每 tick 128 预算 8 tick 排空。
 local Event = require("utils.event")
 local Reset = require("reset")
 local Config = require("config")
@@ -16,6 +27,7 @@ local Lava = require("maps.diggy.lava")
 local Demolishers = require("maps.diggy.demolishers")
 local Safety = require("nuclear_safety")
 local Victory = require("maps.diggy.victory")
+local Vectors = require("maps.diggy.vectors")
 local Milestones = require("milestones")
 local LB = require("leaderboard")
 local Panels = require("ui.panels")
@@ -1508,6 +1520,7 @@ local function check_victory_probe()
 end
 
 local function run_diggy_checks(player)
+  Vectors.emit()
   assert(not assert(State.active(false)).prune_pending,
     "重建后市场清障失效覆盖清理未在首个 idle tick 执行")
   check_caves_and_markets()

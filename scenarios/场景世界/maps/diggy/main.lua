@@ -11,6 +11,7 @@ local Threats = require("maps.diggy.threats")
 local Lava = require("maps.diggy.lava")
 local Demolishers = require("maps.diggy.demolishers")
 local Victory = require("maps.diggy.victory")
+local Reload = require("maps.diggy.reload_check")
 
 Frontier.add_first_open_hook(Caverns.on_first_open)
 Frontier.add_first_open_hook(Threats.on_first_open)
@@ -82,6 +83,7 @@ function Main.spawn_allowed(x, y)
 end
 
 Event.on_nth_tick(1, function()
+  Reload.before_main_tick()
   local state = State.active(false)
   if not state then return end
   if state.prune_pending then
@@ -97,6 +99,10 @@ Event.on_nth_tick(1, function()
   Demolishers.process(state)
   -- 消耗通关采样由 Victory 的 60 tick 事件独立执行；focus 已取消。
 end)
+
+-- 重载测试观察器在主循环之后运行：准备存档在本 tick 主循环已处理完任务后调用 server_save；
+-- 重载后的瞬间快照由上面的 before_main_tick 在任何状态推进前核对。
+Reload.register_events()
 
 Event.on_load(function()
   Main.ensure_loaded()

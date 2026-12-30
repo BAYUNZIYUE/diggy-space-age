@@ -41,7 +41,11 @@ return {
   on_reset_rebuild = Main.rebuild,
   on_leave = Main.leave,
   ensure_loaded = Main.ensure_loaded,
-  tests = { diggy_check = "maps.diggy.check" },
+  tests = {
+    diggy_check = "maps.diggy.check",
+    diggy_perf_check = "maps.diggy.perf_check",
+    diggy_reload_check = "maps.diggy.reload_check",
+  },
   ui = {
     draw_map = UI.draw_map,
     top_buttons = {
