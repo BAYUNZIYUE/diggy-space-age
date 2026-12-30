@@ -992,6 +992,35 @@ local function check_caverns_and_threats(player)
   Stress.recompute(surface, 420, 300)
   assert(not Stress.get_collapse_job(state, "nauvis", 420, 300), "绿洲错误建立塌方倒计时")
 
+  -- Vulcanus 噪音：超阈值且有裸露岩面也不能回退生成 Nauvis 普通虫。
+  local vulcanus_surface = game.surfaces.vulcanus
+  local vss = state.surfaces.vulcanus
+  open_bare_zone(state, vulcanus_surface, 460, 300, 7)
+  local vulcanus_positions = {
+    { 456.5, 295.5 }, { 459.5, 295.5 }, { 462.5, 295.5 },
+    { 456.5, 298.5 }, { 459.5, 298.5 }, { 462.5, 298.5 },
+  }
+  for i, pos in ipairs(vulcanus_positions) do
+    assert(vulcanus_surface.create_entity {
+      name = "assembling-machine-3", position = { x = pos[1], y = pos[2] }, force = player.force,
+    }, "Vulcanus 噪音测试机器创建失败 #" .. i)
+  end
+  assert(Frontier.make_wall(vulcanus_surface, 467, 300, true), "Vulcanus 噪音测试裸露岩面创建失败")
+  for tier = 1, 3 do
+    assert(#Threats.enemy_pack(state, "vulcanus", 460, 300, tier) == 0,
+      "Vulcanus enemy_pack 不得回退 Nauvis 虫种 tier=" .. tier)
+  end
+  state.noise.by_surface.vulcanus = nil
+  local vulcanus_waves_before = vss.stats.noise_waves
+  state.noise.last_scan = game.tick - Rules.THREATS.NOISE_INTERVAL
+  Threats.process()
+  local vulcanus_noise = state.noise.by_surface.vulcanus
+  assert(vss.stats.noise_waves == vulcanus_waves_before and (vulcanus_noise == nil or vulcanus_noise.waves == 0),
+    "Vulcanus 噪音超阈值仍产生普通波次")
+  assert(#vulcanus_surface.find_entities_filtered {
+    area = { { 440, 270 }, { 480, 320 } }, force = "enemy",
+  } == 0, "Vulcanus 噪音生成了普通虫/沙虫")
+
   -- 噪音：同 48×48 区超阈值出兵，冷却 90 秒内不再出兵，增大噪音只增强波次。
   open_bare_zone(state, surface, 460, 300, 7)
   local machines = {}
@@ -1237,6 +1266,43 @@ local function check_vulcanus_features(player)
 
   local candidates = Lava.candidates(state, surface, pool)
   assert(#candidates >= 8, "熔岩池周边没有足够可流地板")
+  -- 离线/多角色救援：game.players 遍历改为支持离线角色；用角色实体注入离线玩家列表验证。
+  local offline_a = assert(surface.create_entity {
+    name = "character", position = { candidates[3].x + 0.5, candidates[3].y + 0.5 }, force = player.force,
+  }, "离线角色 A 创建失败")
+  local offline_b = assert(surface.create_entity {
+    name = "character", position = { candidates[4].x + 0.5, candidates[4].y + 0.5 }, force = player.force,
+  }, "离线角色 B 创建失败")
+  local offline_keys = {
+    [State.tile_key(candidates[3].x, candidates[3].y)] = true,
+    [State.tile_key(candidates[4].x, candidates[4].y)] = true,
+  }
+  local rescues_before = ss.stats.lava_rescues
+  local moved = Lava.rescue_players(state, surface, offline_keys, {
+    { connected = false, character = offline_a },
+    { connected = false, character = offline_b },
+  })
+  assert(moved == 2 and ss.stats.lava_rescues == rescues_before + 2, "离线/多角色未全部转移")
+  for _, character in ipairs({ offline_a, offline_b }) do
+    assert(character.valid and character.surface == surface, "离线/多角色救援后角色丢失")
+    local ct = surface.get_tile(math.floor(character.position.x), math.floor(character.position.y))
+    assert(ct.name ~= "lava" and ct.name ~= "lava-hot", "离线/多角色被留在熔岩")
+  end
+  offline_a.destroy()
+  offline_b.destroy()
+  -- 未被救援列表覆盖的角色仍在目标格时，convert_tile 必须跳过整格而不是 destroy 角色。
+  local skip_candidate = candidates[5]
+  local skip_character = assert(surface.create_entity {
+    name = "character", position = { skip_candidate.x + 0.5, skip_candidate.y + 0.5 }, force = player.force,
+  }, "未救出角色创建失败")
+  local skip_key = State.tile_key(skip_candidate.x, skip_candidate.y)
+  local skip_floor = surface.get_tile(skip_candidate.x, skip_candidate.y).name
+  assert(Lava.convert_tile(state, surface, pool, skip_candidate.x, skip_candidate.y, "lava") == false,
+    "未救出角色所在格仍被转换熔岩")
+  assert(skip_character.valid and not pool.tiles[skip_key] and surface.get_tile(skip_candidate.x, skip_candidate.y).name == skip_floor,
+    "未救出角色被销毁或熔岩格已写入")
+  skip_character.destroy()
+
   local target = candidates[1]
   local rescue_target = candidates[2]
   local reactor = assert(surface.create_entity {
@@ -1341,7 +1407,7 @@ local function check_vulcanus_features(player)
   assert(ss.stats.lava_restored_resources >= 1 and ss.stats.lava_restored >= tile_count,
     "熔岩恢复统计错误")
   State.assert_valid(state)
-  logf("熔岩 3 秒预警/单圈 8～12/墙水岩阻挡/角色转移/热堆 cool/pump 退款/10 分钟逆序恢复与 50% 原矿通过")
+  logf("熔岩 3 秒预警/单圈 8～12/墙水岩阻挡/在线与离线多角色转移/未救出跳过销毁/热堆 cool/pump 退款/10 分钟逆序恢复与 50% 原矿通过")
   logf("撼地虫最小空间与窄通道拒绝/256 格且宽 12 唤醒/5 秒预警/固定 3×3 home/speaker 引导换目标与巡逻/死亡单次奖励清理通过")
 end
 

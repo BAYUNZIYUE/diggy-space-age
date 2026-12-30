@@ -45,7 +45,9 @@ function Threats.tier_for(surface_name, x, y)
 end
 
 function Threats.enemy_pack(state, surface_name, x, y, tier)
-  local sets = PACKS[surface_name] or PACKS.nauvis
+  -- 未配置普通噪声虫种包的星球（Vulcanus）返回空，绝不回退成 Nauvis 虫。
+  local sets = PACKS[surface_name]
+  if not sets or #sets == 0 then return {} end
   tier = math.max(1, math.min(#sets, tier or Threats.tier_for(surface_name, x, y) or 1))
   local set = sets[tier]
   local count = 2 + math.floor(Hash.unit(state.seed, surface_name, x, y, "spawn-count") * 2)
@@ -178,6 +180,7 @@ local function spawn_noise_wave(state, surface, region_x, region_y, rock, scale)
   local center = { x = region_x * T.NOISE_REGION_SIZE + 24, y = region_y * T.NOISE_REGION_SIZE + 24 }
   local tier = math.min(3, scale)
   local names = Threats.enemy_pack(state, surface.name, center.x, center.y, tier)
+  if #names == 0 then return 0 end
   local count = scale + 1
   local spawned = 0
   for i = 1, count do
@@ -211,6 +214,8 @@ function Threats.scan_surface(surface, state)
   if not state or not surface or not surface.valid then return 0 end
   local ss = state.surfaces[surface.name]
   if not ss then return 0 end
+  -- Vulcanus 不吃普通机器噪音波次；该星威胁由熔岩与撼地虫承担。
+  if surface.name == "vulcanus" then return 0 end
   local names = {}
   for name in pairs(T.NOISE_MACHINE) do names[#names + 1] = name end
   local regions = {}

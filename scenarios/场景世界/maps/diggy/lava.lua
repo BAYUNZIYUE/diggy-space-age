@@ -78,22 +78,27 @@ local function find_safe_dry_tile(state, surface, cx, cy, target_keys)
   end
 end
 
-local function rescue_players(state, surface, target_keys)
+--- 遍历所有玩家角色（含离线未连接但角色仍有效者），而不是仅 connected_players。
+--- players 参数仅供测试注入离线/多角色列表，生产默认使用 game.players。
+local function rescue_players(state, surface, target_keys, players)
   local ss = state.surfaces[surface.name]
-  for _, player in ipairs(game.connected_players) do
+  local moved = 0
+  for _, player in pairs(players or game.players) do
     local character = player.character
     if character and character.valid and character.surface == surface then
       local tx, ty = math.floor(character.position.x), math.floor(character.position.y)
       if target_keys[key_of(tx, ty)] then
         local x, y = find_safe_dry_tile(state, surface, tx, ty, target_keys)
-        if x then
-          character.teleport({ x = x + 0.5, y = y + 0.5 }, surface)
+        if x and character.teleport({ x = x + 0.5, y = y + 0.5 }, surface) then
           ss.stats.lava_rescues = ss.stats.lava_rescues + 1
+          moved = moved + 1
         end
       end
     end
   end
+  return moved
 end
+Lava.rescue_players = rescue_players
 
 local function resource_in_tile(surface, x, y)
   for _, entity in ipairs(surface.find_entities_filtered {
@@ -116,7 +121,15 @@ local function convert_tile(state, surface, pool, x, y, tile_name)
     area = { { x + 0.02, y + 0.02 }, { x + 0.98, y + 0.98 } },
   }
   for _, entity in ipairs(entities) do
-    if entity.valid and math.floor(entity.position.x) == x and math.floor(entity.position.y) == y then
+    if entity.valid and math.floor(entity.position.x) == x and math.floor(entity.position.y) == y
+      and entity.type == "character" then
+      -- 救援失败或非 player 角色仍在格内时跳过本格转换，绝不销毁角色。
+      return false
+    end
+  end
+  for _, entity in ipairs(entities) do
+    if entity.valid and math.floor(entity.position.x) == x and math.floor(entity.position.y) == y
+      and entity.type ~= "character" then
       if entity.type == "reactor" then
         if entity.temperature > 900 then pool.cooled_reactors = (pool.cooled_reactors or 0) + 1 end
         Safety.cool(entity)
@@ -133,6 +146,7 @@ local function convert_tile(state, surface, pool, x, y, tile_name)
   Stress.invalidate(surface, x, y, Rules.STRESS.BASE_RADIUS)
   return true
 end
+Lava.convert_tile = convert_tile
 
 local function clear_warnings(pool)
   for _, id in ipairs(pool.warning_renders or {}) do

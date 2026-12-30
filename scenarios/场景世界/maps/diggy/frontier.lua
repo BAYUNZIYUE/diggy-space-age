@@ -92,6 +92,7 @@ function Frontier.make_wall(surface, x, y, replace)
     end
   end
   geometry_changed(surface, x, y, Rules.STRESS.BASE_RADIUS)
+  Frontier.prune_invalid_covers_near(state, surface, x, y)
   return State.cover_count(ss, x, y) > 0
 end
 
@@ -200,7 +201,8 @@ local function open_job(state, job)
   for _, hook in ipairs(first_open_hooks) do hook(state, surface, job.x, job.y) end
   advance_frontier(state, surface, job.x, job.y)
   geometry_changed(surface, job.x, job.y, Rules.STRESS.BASE_RADIUS + 2)
-  Frontier.prune_invalid_covers_area(state, surface, job.x, job.y, 18)
+  -- 瓦片变更只会让相邻 1 格内跨格碰撞的覆盖物（如 Gleba 树）失效；按事件只查 3×3。
+  Frontier.prune_invalid_covers_near(state, surface, job.x, job.y)
 end
 
 --- 蛇形洞/房间内部开格：同一 opened 事务与资源显影，但不递归触发随机洞/刷怪滚签。
@@ -224,6 +226,7 @@ function Frontier.open_carved_tile(state, surface, x, y)
   Resources.reveal(state, surface, x, y)
   advance_frontier(state, surface, x, y)
   geometry_changed(surface, x, y, Rules.STRESS.BASE_RADIUS + 2)
+  Frontier.prune_invalid_covers_near(state, surface, x, y)
   return true
 end
 
@@ -273,19 +276,29 @@ function Frontier.prune_invalid_covers(state)
   return removed
 end
 
--- 事件局部修复：只检查指定半径内的覆盖记录，恢复被引擎邻格操作误删的前沿墙。
-function Frontier.prune_invalid_covers_area(state, surface, x, y, radius)
+local repairing_covers = false
+
+-- 事件局部修复：瓦片写入只会误删相邻 1 格内跨格碰撞的覆盖物（如 Gleba 树）。
+-- 仅检查变更格周围 3×3，替代原先每格 37×37 扫描；递归恢复由 repairing_covers 截断。
+function Frontier.prune_invalid_covers_near(state, surface, x, y)
+  if repairing_covers then return 0 end
   local ss = state and state.surfaces[surface.name]
   if not ss or not surface.valid then return 0 end
-  local removed = 0
-  for ty = y - radius, y + radius do
-    for tx = x - radius, x + radius do
-      local key = State.tile_key(tx, ty)
-      local covers = ss.covers[key]
-      if covers then removed = removed + prune_cover_list(state, surface, ss, key, covers) end
+  repairing_covers = true
+  local ok, result = pcall(function()
+    local removed = 0
+    for ty = y - 1, y + 1 do
+      for tx = x - 1, x + 1 do
+        local key = State.tile_key(tx, ty)
+        local covers = ss.covers[key]
+        if covers then removed = removed + prune_cover_list(state, surface, ss, key, covers) end
+      end
     end
-  end
-  return removed
+    return removed
+  end)
+  repairing_covers = false
+  if not ok then error(result, 0) end
+  return result
 end
 
 function Frontier.process(budget)

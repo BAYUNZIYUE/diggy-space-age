@@ -56,7 +56,10 @@ function Victory.simulate_check(values, muted, completed, achieve_count)
   return { ready = ready, completed = completed, achieve_count = achieve_count }
 end
 
---- 从所有有效表面（含太空平台表面）读取 output_count；阶段 A 已验证 output=实际消耗。
+--- 从所有有效表面（含太空平台表面）读取 output_count；阶段 A 已验证 output=经济流出(消耗)。
+--- 已知边界（M8 实测）：真实回收机启用隐藏 recycling 配方后消耗科技包也会计入
+--- output_count（automation-science-pack 回收时约每次消耗 +1，回收返还计入 input_count）；
+--- 当前接受引擎“任意机器消耗”口径，无法从聚合统计区分实验室与回收机。
 function Victory.collect_values()
   local values = {}
   for _, entry in ipairs(V.ITEMS) do

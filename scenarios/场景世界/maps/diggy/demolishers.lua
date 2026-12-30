@@ -53,6 +53,9 @@ function Demolishers.measure_region(state, surface, x, y)
       end
     end
   end
+  -- 口径说明：width 仅从中心格沿水平/垂直正交四向向两侧统计连续开放地板，取两轴最小总长度。
+  -- 这是「最窄通道≥12」的快速局部近似，不是全区域最窄截面或图论瓶颈；用于拒绝细长通道，
+  -- 不保证任意异形区域都能找到真正最窄处。
   local function run(dx, dy)
     local n = 0
     local tx, ty = x, y
