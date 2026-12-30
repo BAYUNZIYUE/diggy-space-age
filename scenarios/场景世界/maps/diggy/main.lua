@@ -5,6 +5,7 @@ local State = require("maps.diggy.state")
 local Generator = require("maps.diggy.generator")
 local Frontier = require("maps.diggy.frontier")
 local Resources = require("maps.diggy.resources")
+local Stress = require("maps.diggy.stress")
 
 local Main = {}
 
@@ -51,7 +52,8 @@ function Main.leave()
     game.map_settings.enemy_expansion.enabled = state.saved_settings.enemy_expansion_enabled
   end
   Generator.unbind()
-  -- M2：stress/caverns/lava/demolishers 在这里清渲染与本地缓存；清图仍归框架。
+  Stress.leave(state)
+  -- 后续 caverns/lava/demolishers 在这里清渲染与本地缓存；清图仍归框架。
 end
 
 function Main.ensure_loaded()
@@ -59,6 +61,7 @@ function Main.ensure_loaded()
   if not state then return false end
   -- 只重绑模块缓存；不得重新生成区块、市场、矿点或发首开奖励。
   Generator.bind(state)
+  State.rebind(state)
   return true
 end
 
@@ -71,8 +74,8 @@ Event.on_nth_tick(1, function()
   if not state then return end
   Frontier.process_restores()
   Frontier.process(Rules.DIG_BUDGET)
-  Resources.process_respawns()
-  -- M2 挂点：stress.process → liquids.process → rumbles.process。
+  Stress.process()
+  -- 后续挂点：liquids.process → rumbles.process。
 end)
 
 Event.on_load(function()

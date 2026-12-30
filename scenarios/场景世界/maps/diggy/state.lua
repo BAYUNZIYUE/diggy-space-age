@@ -12,12 +12,17 @@ local function new_surface(name)
     cover_units = {},
     infinite_sites = {},
     spawn_ready = false,
+    stress = { warnings = {} },
     stats = {
       first_opens = 0,
       resources_created = 0,
       special_created = 0,
       infinite_created = 0,
+      infinite_refills = 0,
       robot_restores = 0,
+      collapses = 0,
+      collapses_held = 0,
+      collapse_tiles = 0,
     },
   }
 end
@@ -28,8 +33,11 @@ function State.new(run, seed)
     run_id = run.id,
     seed = seed,
     surfaces = {},
-    jobs = { digs = {}, digs_index = {}, respawns = {}, respawns_index = {}, restores = {} },
-    focus = {}, -- 后续主星选择的预留命名空间；M1 不实现选择或任何加成。
+    jobs = {
+      digs = {}, digs_index = {}, restores = {},
+      stress_cells = {}, stress_cells_index = {}, collapses = {}, collapses_index = {},
+    },
+    focus = {}, -- 后续主星选择的预留命名空间；当前不实现选择或任何加成。
     rooms = {}, demolishers = {}, noise = {},
     victory = { last = {}, achieved = false },
     saved_settings = { surfaces = {} },
@@ -98,6 +106,26 @@ function State.cover_count(surface_state, x, y)
   return covers and #covers or 0
 end
 
+function State.rebind(state)
+  if not state then return false end
+  state.jobs = state.jobs or {}
+  for _, field in ipairs({ "digs", "restores", "stress_cells", "collapses" }) do
+    state.jobs[field] = state.jobs[field] or {}
+    state.jobs[field .. "_index"] = state.jobs[field .. "_index"] or {}
+  end
+  state.jobs.respawns, state.jobs.respawns_index = nil, nil
+  for _, name in ipairs(Rules.PLANET_ORDER) do
+    local ss = state.surfaces[name]
+    ss.stress = ss.stress or { warnings = {} }
+    ss.stress.warnings = ss.stress.warnings or {}
+    ss.stats.infinite_refills = ss.stats.infinite_refills or 0
+    ss.stats.collapses = ss.stats.collapses or 0
+    ss.stats.collapses_held = ss.stats.collapses_held or 0
+    ss.stats.collapse_tiles = ss.stats.collapse_tiles or 0
+  end
+  return true
+end
+
 function State.assert_valid(state)
   assert(type(state) == "table" and state.version == Rules.VERSION, "Diggy 状态版本错误")
   assert(type(state.run_id) == "number" and type(state.seed) == "number", "Diggy 周目或种子错误")
@@ -109,13 +137,13 @@ function State.assert_valid(state)
     local site = s.infinite_sites[1]
     assert(type(site.x) == "number" and type(site.y) == "number" and type(site.name) == "string", "Diggy 无限矿点字段错误：" .. name)
   end
-  for _, field in ipairs({ "digs", "respawns" }) do
+  for _, field in ipairs({ "digs", "restores", "stress_cells", "collapses" }) do
     local queue = state.jobs[field]
     assert(type(queue) == "table", "Diggy 队列错误：" .. field)
     for i, job in ipairs(queue) do
       assert(job.run_id == state.run_id and type(job.surface_name) == "string", "Diggy 旧周目任务：" .. field .. ":" .. i)
       assert(type(job.x) == "number" and type(job.y) == "number", "Diggy 任务坐标错误：" .. field .. ":" .. i)
-      if field == "respawns" then assert(type(job.due) == "number" and job.due >= 0, "Diggy 重生时刻错误") end
+      if field == "collapses" then assert(type(job.due) == "number" and job.due >= 0, "Diggy 塌方时刻错误") end
     end
   end
   return true

@@ -9,12 +9,15 @@ local State = require("maps.diggy.state")
 local Generator = require("maps.diggy.generator")
 local Frontier = require("maps.diggy.frontier")
 local Resources = require("maps.diggy.resources")
+local Stress = require("maps.diggy.stress")
 
 local stage = 0
 local run_before = 0
 local stage_tick = 0
 local probed_x, probed_y = 0, 0
 local initial_freeze = {}
+local drill_probe = nil
+local stress_probe = nil
 
 local function logf(text)
   log("[diggy-check] " .. text)
@@ -59,6 +62,111 @@ local function check_registry()
   assert(map.economy.time_income and not map.economy.research_income and map.economy.kill_income, "Diggy 经济配置错误")
   assert(Maps.tests.diggy_check == "maps.diggy.check", "diggy_check 未注册")
   logf("注册、expected_ids 对应顺序、入口经济/市场/features 通过")
+end
+
+local function check_stress_math()
+  local C = Rules.STRESS
+  assert(Stress.masks[4].points == 57 and Stress.masks[4].sum == 140, "R4 掩码应为 57 点/W4=140")
+  for _, radius in ipairs(C.RADII) do
+    assert(Stress.masks[radius].points > 0 and Stress.kernels[radius], "缺少半径核：" .. radius)
+  end
+
+  local function raw_kernel(radius, ox, oy)
+    local r2 = (radius + 0.2) ^ 2
+    local function w(x, y)
+      local d2 = x * x + y * y
+      if d2 <= r2 / 9 then return 4 end
+      if d2 <= 4 * r2 / 9 then return 3 end
+      if d2 <= r2 then return 2 end
+      return 0
+    end
+    local sum = 0
+    for a = 0, 1 do
+      for b = 0, 1 do sum = sum + w(ox - a, oy - b) end
+    end
+    return math.floor(C.MICRO * sum / (4 * Stress.masks[radius].sum) + 0.5)
+  end
+  for _, radius in ipairs(C.RADII) do
+    local R = radius
+    for ox = -R, R + 1 do
+      for oy = -R, R + 1 do
+        local k = Stress.kernel_micro(R, ox, oy)
+        assert(k == raw_kernel(R, ox, oy), "核量化不匹配 R=" .. R .. " (" .. ox .. "," .. oy .. ")")
+        assert(k == Stress.kernel_micro(R, 1 - ox, oy), "核水平镜像不对称")
+        assert(k == Stress.kernel_micro(R, ox, 1 - oy), "核垂直镜像不对称")
+        assert(k == Stress.kernel_micro(R, oy, ox), "核转置不对称")
+        assert(k == Stress.kernel_micro(R, 1 - oy, ox), "核 90° 旋转不对称")
+      end
+    end
+  end
+
+  local quality_cases = { [0] = 5, [1] = 6, [2] = 7, [3] = 8, [5] = 10 }
+  for level, expected in pairs(quality_cases) do
+    assert(Stress.quality_radius(level) == expected, "石墙品质范围错误 level=" .. level)
+  end
+  assert(Stress.quality_radius(0) == 5 and Stress.quality_radius(1) == 6 and Stress.quality_radius(2) == 7
+    and Stress.quality_radius(3) == 8 and Stress.quality_radius(5) == 10, "品质 R5/6/7/8/10 错误")
+  assert(C.SUPPORT["stone-wall"] == 500 and C.SUPPORT.gate == 200 and C.SUPPORT.market == 900
+    and C.SUPPORT["nuclear-reactor"] == 400, "工程支撑强度表错误")
+  assert(C.NATURAL["big-rock"] == 200 and C.NATURAL["huge-rock"] == 250, "普通/大型岩石支撑强度错误")
+  assert(C.TREE_STRENGTH == 50 and C.TREE_CAP_PER_TILE == 200 and C.FLOORS["stone-brick"] == 3
+    and C.FLOORS.concrete == 4 and C.FLOORS["refined-concrete"] == 6, "树/地坪支撑常量错误")
+
+  local boundary = C.COLLAPSE_CENTI * C.MICRO
+  local near = C.NEAR_CENTI * C.MICRO
+  assert(Stress.level(near) == 0 and Stress.level(near + 1) == 1, "S>3.30 严格阈值错误")
+  assert(Stress.level(boundary) == 1 and Stress.level(boundary + 1) == 2, "S>3.57 严格阈值错误")
+  assert(Stress.score(1000000, 0, 0) == 400000000, "满载/空支撑应力不等于 4.0")
+  assert(Stress.score(0, 0, 3) == -3000000, "地坪百分数扣减错误")
+
+  -- 非对称开放区、支撑与地坪一起做四向旋转与镜像，分数与分项必须完全一致。
+  local base = {
+    open = {},
+    supports = {
+      { x = -3, y = -1, strength_centi = 500, radius = 5 },
+      { x = 2, y = 3, strength_centi = 400, radius = 4 },
+      { x = -1, y = 4, strength_centi = 50, radius = 4 },
+    },
+    floors = { ["0,0"] = 4, ["1,0"] = 3, ["0,1"] = 6, ["1,1"] = 3 },
+    floor_tiles = { { x = 0, y = 0, centi = 4 }, { x = 1, y = 0, centi = 3 }, { x = 0, y = 1, centi = 6 }, { x = 1, y = 1, centi = 3 } },
+  }
+  for y = -3, 4 do
+    for x = -4, 5 do base.open[#base.open + 1] = { x = x, y = y } end
+  end
+  local function transformed(fn)
+    local out = { open = {}, supports = {}, floors = {}, floor_tiles = {} }
+    for _, p in ipairs(base.open) do
+      local x, y = fn(p.x, p.y)
+      out.open[#out.open + 1] = { x = x, y = y }
+    end
+    for _, p in ipairs(base.supports) do
+      local x, y = fn(p.x, p.y)
+      out.supports[#out.supports + 1] = { x = x, y = y, strength_centi = p.strength_centi, radius = p.radius }
+    end
+    for _, p in ipairs(base.floor_tiles) do
+      local x, y = fn(p.x, p.y)
+      out.floors[State.tile_key(x, y)] = p.centi
+      out.floor_tiles[#out.floor_tiles + 1] = { x = x, y = y, centi = p.centi }
+    end
+    return out
+  end
+  local base_score, base_terms = Stress.compute_geometry(base, 0, 0)
+  local variants = {
+    transformed(function(x, y) return 1 - y, x end),
+    transformed(function(x, y) return 1 - x, 1 - y end),
+    transformed(function(x, y) return y, 1 - x end),
+    transformed(function(x, y) return 1 - x, y end),
+    transformed(function(x, y) return x, 1 - y end),
+    transformed(function(x, y) return y, x end),
+  }
+  for i, layout in ipairs(variants) do
+    local score, terms = Stress.compute_geometry(layout, 0, 0)
+    assert(score == base_score, "布局旋转/镜像 #" .. i .. " 分数不对称")
+    assert(serpent.line(terms) == serpent.line(base_terms), "布局旋转/镜像 #" .. i .. " 分项不对称")
+  end
+  logf("应力纯函数：57 点/W4=140、量化核对称、R5/6/7/8/10、3.30/3.57 严格边界与布局对称通过；"
+    .. "样本 baseline score=" .. base_score .. " open=" .. base_terms.open_micro
+    .. " support=" .. base_terms.support_micro .. " floor=" .. base_terms.floor_centi)
 end
 
 local function check_caves_and_markets()
@@ -331,41 +439,185 @@ local function check_infinite_resources()
     logf(name .. " 无限矿 " .. expected .. " 格实体化通过 site=" .. site.x .. "," .. site.y)
   end
 
-  local name = "aquilo"
-  local surface = game.surfaces.aquilo
-  local site = state.surfaces[name].infinite_sites[1]
-  local ore = assert(resource_at(surface, site.x, site.y))
-  local event_name = defines.events.on_resource_depleted
-  script.get_event_handler(event_name) { name = event_name, tick = game.tick, entity = ore }
-  ore.destroy()
-  logf("Aquilo 耗竭诊断 jobs=" .. #state.jobs.respawns .. " now=" .. game.tick
-    .. " due=" .. tostring(state.jobs.respawns[1] and state.jobs.respawns[1].due) .. " expected=" .. (game.tick + Rules.RESPAWN_TICKS))
-  assert(#state.jobs.respawns == 1 and state.jobs.respawns[1].due == game.tick + Rules.RESPAWN_TICKS,
-    "无限矿未统一延迟 60 秒")
-  Resources.process_respawns()
-  assert(not resource_at(surface, site.x, site.y), "无限矿提前重建")
-  state.jobs.respawns[1].due = game.tick -- 到期分支立即验证，不让专项等待真实 60 秒。
-  Resources.process_respawns()
-  ore = assert(resource_at(surface, site.x, site.y), "无限矿到期未在原格重建")
-  assert(ore.name == site.name and #state.jobs.respawns == 0, "无限矿重建矿种或队列错误")
+  for _, name in ipairs({ "gleba", "fulgora", "aquilo" }) do
+    local surface = game.surfaces[name]
+    local site = state.surfaces[name].infinite_sites[1]
+    local ore = assert(resource_at(surface, site.x, site.y))
+    if name == "gleba" then
+      -- 只留中心矿，确保采矿机的 mining_target 明确指向待耗竭实体。
+      for _, other in ipairs(surface.find_entities_filtered { name = "stone", position = ore.position, radius = 4 }) do
+        if other ~= ore then other.destroy() end
+      end
+      local drill = assert(surface.create_entity {
+        name = "electric-mining-drill", position = ore.position, force = game.forces.player,
+      }, "无法创建无限矿采矿机")
+      local drop = drill.drop_position
+      assert(surface.create_entity { name = "wooden-chest", position = drop, force = game.forces.player },
+        "无法创建无限矿落料箱")
+      drill.energy = 1000000000
+      drill_probe = { surface = surface, ore = ore, drill = drill, refilled = false }
+    else
+      local before = state.surfaces[name].stats.infinite_refills
+      ore.amount = 1
+      local event_name = defines.events.on_resource_depleted
+      script.get_event_handler(event_name) { name = event_name, tick = game.tick, entity = ore }
+      assert(ore.valid and ore.amount == Rules.INFINITE_AMOUNT and state.surfaces[name].stats.infinite_refills == before + 1,
+        name .. " 耗竭事件未直接回填原实体")
+    end
+  end
+  assert(state.jobs.respawns == nil and state.jobs.respawns_index == nil, "无限矿仍存在延迟重建队列")
   State.assert_valid(state)
-  logf("五星无限矿点、Nauvis/Vulcanus 原生无限配置及其余延迟原格重建通过")
+  logf("五星无限矿点、Fulgora/Aquilo 原实体直接回填通过；Gleba 采矿机续采进入异步验证")
+end
+
+local function open_bare_zone(state, surface, cell_x, cell_y, half)
+  local ss = state.surfaces[surface.name]
+  for y = cell_y - half, cell_y + half + 1 do
+    for x = cell_x - half, cell_x + half + 1 do
+      Generator.ensure_generated_at(surface, x, y)
+      surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, x, y), position = { x, y } } }, true, false)
+      State.mark_opened(ss, x, y)
+    end
+  end
+end
+
+local function check_stress_actual(player)
+  local state = assert(State.active(false))
+  local surface = game.surfaces.nauvis
+  local ss = state.surfaces.nauvis
+
+  -- A：充分开放热区，倒计时内补四根普通石墙，到期应重算并取消。
+  local ax, ay = 300, 300
+  open_bare_zone(state, surface, ax, ay, 5)
+  local score_a = Stress.compute_cell(surface, ax, ay)
+  assert(score_a > Rules.STRESS.COLLAPSE_CENTI * Rules.STRESS.MICRO,
+    "救援测试区不是热区：" .. score_a)
+  Stress.recompute(surface, ax, ay)
+  local job_a = assert(Stress.get_collapse_job(state, "nauvis", ax, ay), "热区 A 未建立倒计时")
+  assert(job_a.due == game.tick + Rules.STRESS.DELAY_TICKS, "倒计时不是 150 tick")
+  assert(ss.stress.warnings[State.tile_key(ax, ay)], "热区 A 缺少警示")
+  Stress.recompute(surface, ax, ay)
+  assert(Stress.get_collapse_job(state, "nauvis", ax, ay) == job_a and job_a.due == game.tick + Rules.STRESS.DELAY_TICKS,
+    "同单元重复重算重置/重复建立倒计时")
+
+  local rescue_walls = {}
+  local built_event = defines.events.on_built_entity
+  for _, p in ipairs({ { ax, ay }, { ax + 1, ay }, { ax, ay + 1 }, { ax + 1, ay + 1 },
+      { ax - 1, ay }, { ax + 2, ay + 1 } }) do
+    local wall = assert(surface.create_entity {
+      name = "stone-wall", position = { x = p[1] + 0.5, y = p[2] + 0.5 }, force = player.force,
+    }, "无法创建救援石墙")
+    script.get_event_handler(built_event) {
+      name = built_event, tick = game.tick, entity = wall, player_index = player.index,
+    }
+    rescue_walls[#rescue_walls + 1] = wall
+  end
+  local score_a_after = Stress.compute_cell(surface, ax, ay)
+  assert(score_a_after <= Rules.STRESS.COLLAPSE_CENTI * Rules.STRESS.MICRO,
+    "四石墙未把 A 降回阈值内：" .. score_a_after)
+
+  -- B：保持热区，验证资源保留/重挖、支撑/大型 SA 敌人不埋、热反应堆降温。
+  local bx, by = 340, 300
+  open_bare_zone(state, surface, bx, by, 5)
+  local score_b = Stress.compute_cell(surface, bx, by)
+  assert(score_b > Rules.STRESS.COLLAPSE_CENTI * Rules.STRESS.MICRO, "触发测试区不是热区：" .. score_b)
+  local resource = assert(surface.create_entity {
+    name = "iron-ore", position = { x = bx + 0.5, y = by + 0.5 }, amount = 12345, force = "neutral",
+  }, "无法创建塌方资源")
+  local chest = assert(surface.create_entity {
+    name = "wooden-chest", position = { x = bx + 0.5, y = by + 0.5 }, force = "neutral",
+  }, "无法创建塌方测试箱")
+  local support_wall = assert(surface.create_entity {
+    name = "stone-wall", position = { x = bx + 1.5, y = by + 0.5 }, force = player.force,
+  }, "无法创建塌方支撑石墙")
+  local reactor = assert(surface.create_entity {
+    name = "nuclear-reactor", position = { x = bx + 1.5, y = by + 1.5 }, force = player.force,
+  }, "无法创建塌方热反应堆")
+  reactor.temperature = 1000
+  local enemy = assert(surface.create_entity {
+    name = "small-stomper-pentapod", position = { x = bx - 2.5, y = by + 0.5 }, force = "enemy",
+  }, "无法创建大型 SA 敌人")
+  if enemy.commandable then
+    pcall(function() enemy.commandable.set_command { type = defines.command.stop } end)
+  end
+  Stress.recompute(surface, bx, by)
+  local job_b = assert(Stress.get_collapse_job(state, "nauvis", bx, by), "热区 B 未建立倒计时")
+
+  local before = {
+    held = ss.stats.collapses_held,
+    collapsed = ss.stats.collapses,
+    tiles = ss.stats.collapse_tiles,
+    opens = ss.stats.first_opens,
+    resources = ss.stats.resources_created,
+  }
+  return {
+    surface = surface, sx = ax, sy = ay, tx = bx, ty = by,
+    rescue_walls = rescue_walls, resource = resource, chest = chest,
+    support_wall = support_wall, reactor = reactor, enemy = enemy,
+    enemy_x = bx - 3, enemy_y = by,
+    deadline = game.tick + Rules.STRESS.DELAY_TICKS,
+    before = before,
+  }
+end
+
+local function check_stress_results(probe)
+  local state = assert(State.active(false))
+  local surface = probe.surface
+  local ss = state.surfaces.nauvis
+  assert(Stress.get_collapse_job(state, "nauvis", probe.sx, probe.sy) == nil, "救援格倒计时未结束")
+  assert(Stress.get_collapse_job(state, "nauvis", probe.tx, probe.ty) == nil, "触发格倒计时未结束")
+  assert(ss.stats.collapses_held >= probe.before.held + 1, "到期重算取消未计为支撑住")
+  assert(ss.stats.collapses >= probe.before.collapsed + 1 and ss.stats.collapse_tiles > probe.before.tiles,
+    "热区到期未发生塌方回填")
+
+  for _, wall in ipairs(probe.rescue_walls) do assert(wall.valid, "救援石墙被塌方误毁") end
+  for dy = 0, 1 do
+    for dx = 0, 1 do
+      assert(State.cover_count(ss, probe.sx + dx, probe.sy + dy) == 0, "已救援震中仍被回填")
+    end
+  end
+
+  assert(probe.resource.valid and probe.resource.amount == 12345, "塌方未保留资源或改了储量")
+  assert(State.cover_count(ss, probe.tx, probe.ty) > 0, "资源格未被塌方覆盖")
+  assert(State.cover_count(ss, probe.tx - 2, probe.ty) > 0, "16 倍扩散未回填相邻热区格")
+  assert(probe.support_wall.valid and State.cover_count(ss, probe.tx + 1, probe.ty) == 0, "支撑石墙被埋或摧毁")
+  assert(probe.reactor.valid and probe.reactor.temperature <= 900, "热反应堆未被核安全降温")
+  assert(State.cover_count(ss, probe.tx + 1, probe.ty + 1) == 0, "反应堆格被回填")
+  assert(probe.enemy.valid and State.cover_count(ss, probe.enemy_x, probe.enemy_y) == 0, "大型 SA 敌人被埋杀")
+  assert(not probe.chest.valid, "普通建筑未被塌方摧毁")
+
+  local opens, resources = ss.stats.first_opens, ss.stats.resources_created
+  local redig = Frontier.dig_tile(surface, probe.tx, probe.ty, "test")
+  assert(redig == "cleared" or redig == "queued", "塌方覆盖未被清除")
+  Frontier.flush()
+  assert(State.cover_count(ss, probe.tx, probe.ty) == 0, "重挖后资源格仍残留覆盖")
+  assert(probe.resource.valid and probe.resource.amount == 12345, "重挖重复发矿或改动原资源")
+  assert(ss.stats.first_opens == opens and ss.stats.resources_created == resources,
+    "塌方后重挖重复记首开/发矿")
+  assert(State.is_opened(ss, probe.tx, probe.ty), "塌方重挖丢失 opened")
+  logf("应力实测：150 tick 到期重算取消、16 倍扩散回填、资源保留/重挖不重复、支撑与大型 SA 敌人不埋、热反应堆 cool 通过")
 end
 
 local function run_diggy_checks(player)
   check_caves_and_markets()
   check_idempotent_load_and_resources()
+  check_stress_math()
   check_first_open_and_frontier()
   check_event_paths(player)
   check_infinite_resources()
-  assert_serializable(storage.run.diggy, "storage.run.diggy")
-  logf("storage 可序列化检查通过（M1 未做存档重载）")
+  stress_probe = check_stress_actual(player)
+  logf("storage 可序列化检查通过（应力/异步用例将在 150 tick 后复核）")
 end
 
 local function check_new_run()
   local state = assert(State.active(false))
   assert(storage.run.id == run_before + 1 and state.run_id == storage.run.id, "同图重开 run_id 未恰增 1")
-  assert(#state.jobs.digs == 0 and #state.jobs.respawns == 0 and #state.jobs.restores == 0, "同图重开残留旧任务")
+  assert(#state.jobs.digs == 0 and #state.jobs.collapses == 0 and #state.jobs.restores == 0,
+    "同图重开残留旧挖掘/塌方/恢复任务")
+  for _, job in ipairs(state.jobs.stress_cells) do
+    assert(job.run_id == state.run_id, "同图重开残留旧周目应力任务")
+  end
+  assert(state.jobs.respawns == nil and state.jobs.respawns_index == nil, "无限矿旧延迟队列残留")
   assert(state.surfaces.nauvis.stats.first_opens == 0 and not State.is_opened(state.surfaces.nauvis, probed_x, probed_y),
     "同图重开残留 opened/统计")
   check_caves_and_markets()
@@ -401,6 +653,52 @@ Event.on_nth_tick(1, function()
     elseif stage == 1 then
       if Reset.get_state() == "idle" and storage.run.id > run_before then
         run_diggy_checks(game.players[1])
+        stage_tick = game.tick
+        stage = "prime_drill"
+      else
+        wait_or_fail()
+      end
+    elseif stage == "prime_drill" then
+      local probe = assert(drill_probe, "缺少采矿机测试对象")
+      assert(game.tick - stage_tick < 300, "采矿机未在 300 tick 内锁定无限矿")
+      if probe.drill.valid then
+        probe.drill.energy = 1000000000
+        if not probe.depleting and probe.drill.status == 1 and probe.drill.mining_target == probe.ore then
+          probe.depleting = true
+          probe.refills_before = State.active(false).surfaces.gleba.stats.infinite_refills
+          probe.ore.amount = 1
+        elseif probe.depleting then
+          local state = assert(State.active(false))
+          if state.surfaces.gleba.stats.infinite_refills > probe.refills_before then
+            assert(probe.ore.valid and probe.ore.amount == Rules.INFINITE_AMOUNT,
+              "Gleba 无限石采空事件未原实体回填")
+            probe.refilled = true
+            logf("Gleba 在位采矿机 status=1、mining_target 指向原矿；真实采空事件内 amount 回填 300000")
+            stage = "stress_wait"
+          end
+        end
+      end
+    elseif stage == "stress_wait" then
+      assert(drill_probe and drill_probe.drill.valid, "等待塌方期间无限矿采矿机消失")
+      drill_probe.drill.energy = 1000000000
+      if stress_probe.reactor.valid and Stress.get_collapse_job(
+          assert(State.active(false)), "nauvis", stress_probe.tx, stress_probe.ty) then
+        stress_probe.reactor.temperature = 1000
+      end
+      local state = assert(State.active(false))
+      local done = game.tick >= stress_probe.deadline
+        and Stress.get_collapse_job(state, "nauvis", stress_probe.sx, stress_probe.sy) == nil
+        and Stress.get_collapse_job(state, "nauvis", stress_probe.tx, stress_probe.ty) == nil
+        and drill_probe.ore.valid and drill_probe.ore.amount < Rules.INFINITE_AMOUNT
+      if done then
+        check_stress_results(stress_probe)
+        local drill, ore = drill_probe.drill, drill_probe.ore
+        assert(drill_probe.refilled and drill.valid and ore.valid, "无限矿/采矿机未继续存在")
+        assert(drill.status == 1 and drill.mining_target == ore, "回填后在位采矿机未继续工作或丢失 target")
+        assert(ore.amount < Rules.INFINITE_AMOUNT and ore.amount > 0, "回填后采矿机未实际消耗矿量")
+        assert_serializable(storage.run.diggy, "storage.run.diggy")
+        logf("回填后采矿机继续工作：status=" .. drill.status .. " target=" .. drill.mining_target.name
+          .. " amount=" .. ore.amount)
         run_before = storage.run.id
         stage_tick = game.tick
         assert(Reset.begin("diggy"))

@@ -8,6 +8,15 @@ local Resources = require("maps.diggy.resources")
 
 local Frontier = {}
 local CAUSE_ID = { player = 1, damage = 2, script = 3, robot = 4, test = 5 }
+local geometry_listener = nil
+
+function Frontier.set_geometry_listener(listener)
+  geometry_listener = listener
+end
+
+local function geometry_changed(surface, x, y, radius)
+  if geometry_listener then geometry_listener(surface, x, y, radius) end
+end
 
 local function tile_job_key(surface_name, x, y)
   return surface_name .. ":" .. State.tile_key(x, y)
@@ -74,6 +83,7 @@ function Frontier.make_wall(surface, x, y, replace)
       create_cover(surface, ss, x, y, chimney)
     end
   end
+  geometry_changed(surface, x, y, Rules.STRESS.BASE_RADIUS)
   return State.cover_count(ss, x, y) > 0
 end
 
@@ -134,6 +144,7 @@ function Frontier.dig_tile(surface, x, y, cause, source_unit, source_entity)
     local cover = remove_cover(ss, x, y, source_unit, source_entity)
     if not cover then return false end
     if not source_unit and not source_entity and cover.entity and cover.entity.valid then cover.entity.destroy() end
+    geometry_changed(surface, x, y, Rules.STRESS.BASE_RADIUS)
     if State.cover_count(ss, x, y) > 0 then return "cover" end
   elseif not state.jobs.digs_index[tile_job_key(surface.name, x, y)] then
     return State.is_opened(ss, x, y) and "cleared" or false
@@ -180,7 +191,7 @@ local function open_job(state, job)
   Resources.reveal(state, surface, job.x, job.y)
   -- M2 挂点：caverns/threats/lava/demolishers 依次复用本事务，不另发首开。
   advance_frontier(state, surface, job.x, job.y)
-  -- M2 挂点：最后统一使受影响 9×9 应力单元失效并列队。
+  geometry_changed(surface, job.x, job.y, Rules.STRESS.BASE_RADIUS + 2)
 end
 
 function Frontier.sort_jobs(jobs)

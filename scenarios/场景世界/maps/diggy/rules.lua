@@ -5,15 +5,51 @@ Rules.ID = "diggy"
 Rules.VERSION = 1
 Rules.CHUNK_SIZE = 32
 Rules.DIG_BUDGET = 128
-Rules.RESPAWN_BUDGET = 16
 Rules.SPAWN_RADIUS = { nauvis = 12, vulcanus = 10, gleba = 10, fulgora = 10, aquilo = 10 }
 Rules.PLANET_ORDER = { "nauvis", "vulcanus", "gleba", "fulgora", "aquilo" }
 Rules.ALIEN_RESOURCE_SCALE = { frequency = 0.17, size = 0.17, richness = 0.17 }
-Rules.RESPAWN_TICKS = 60 * 60
 Rules.INFINITE_MIN_DISTANCE = 80
 Rules.INFINITE_MAX_DISTANCE = 112
 Rules.INFINITE_AMOUNT = 300000
 Rules.SPECIAL_CHANCE = 0.006
+
+-- §2.6 定点应力常量。强度均为百分之一，核为 1e6 量化整数。
+Rules.STRESS = {
+  BASE_RADIUS = 4,
+  MAX_RADIUS = 10,
+  RADII = { 4, 5, 6, 7, 8, 10 },
+  MICRO = 1000000,
+  LOAD_CENTI = 400,
+  NEAR_CENTI = 330,
+  COLLAPSE_CENTI = 357,
+  DELAY_TICKS = 150,
+  SPREAD_FACTOR = 16,
+  DIRTY_BUDGET = 8,
+  COLLAPSE_BUDGET = 1,
+  SUPPORT = { ["stone-wall"] = 500, gate = 200, market = 900, ["nuclear-reactor"] = 400 },
+  NATURAL = {
+    ["big-rock"] = 200, ["big-sand-rock"] = 200, ["huge-rock"] = 250,
+    ["big-volcanic-rock"] = 200, ["huge-volcanic-rock"] = 250,
+    ["big-fulgora-rock"] = 200, fulgurite = 200, ["fulgurite-small"] = 200,
+    ["lithium-iceberg-big"] = 200, ["lithium-iceberg-huge"] = 250,
+    ["iron-stromatolite"] = 200, ["copper-stromatolite"] = 200,
+    ["vulcanus-chimney"] = 200, ["vulcanus-chimney-faded"] = 200,
+    ["vulcanus-chimney-cold"] = 200, ["vulcanus-chimney-short"] = 200,
+    ["vulcanus-chimney-truncated"] = 200,
+    ["fulgoran-ruin-vault"] = 200, ["fulgora-sunk-ruin-big"] = 200,
+    ["fulgora-sunk-ruin-medium-tall"] = 200,
+  },
+  TREE_STRENGTH = 50,
+  TREE_CAP_PER_TILE = 200,
+  FLOORS = {
+    ["stone-brick"] = 3, ["stone-path"] = 3, ["frozen-stone-path"] = 3,
+    concrete = 4, ["hazard-concrete-left"] = 4, ["hazard-concrete-right"] = 4,
+    ["frozen-concrete"] = 4, ["frozen-hazard-concrete-left"] = 4, ["frozen-hazard-concrete-right"] = 4,
+    ["refined-concrete"] = 6, ["refined-hazard-concrete-left"] = 6, ["refined-hazard-concrete-right"] = 6,
+    ["frozen-refined-concrete"] = 6, ["frozen-refined-hazard-concrete-left"] = 6,
+    ["frozen-refined-hazard-concrete-right"] = 6,
+  },
+}
 
 Rules.THEMES = {
   nauvis = {

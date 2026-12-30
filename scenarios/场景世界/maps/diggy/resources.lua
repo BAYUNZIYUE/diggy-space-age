@@ -197,76 +197,13 @@ function Resources.on_resource_depleted(event)
   local ss = state.surfaces[name]
   local site = ss and ss.infinite_sites[1]
   if not site or site.name ~= entity.name or site.radius == nil then return end
-  -- 原油与硫酸泉使用原生 infinite，不进入模拟重建队列。
+  -- 原油与硫酸泉使用原生 infinite；这里只模拟 Gleba/Fulgora/Aquilo。
   if name == "nauvis" or name == "vulcanus" then return end
   local x, y = math.floor(entity.position.x), math.floor(entity.position.y)
   if not site_contains(site, x, y) then return end
-  local key = name .. ":" .. State.tile_key(x, y)
-  if state.jobs.respawns_index[key] then return end
-  local delay = Rules.RESPAWN_TICKS
-  local job = {
-    run_id = state.run_id, surface_name = name, x = x, y = y,
-    name = site.name, due = game.tick + delay,
-  }
-  state.jobs.respawns[#state.jobs.respawns + 1] = job
-  state.jobs.respawns_index[key] = job
-end
-
-local function respawn_less(a, b)
-  if a.due ~= b.due then return a.due < b.due end
-  return Hash.position_less(a, b)
-end
-
-local function blocked(surface, job)
-  local tile = surface.get_tile(job.x, job.y)
-  if not tile.valid or tile.name == "out-of-map" or tile.name == "lava" or tile.name == "lava-hot" then return true end
-  local entities = surface.find_entities_filtered {
-    area = { { job.x + 0.02, job.y + 0.02 }, { job.x + 0.98, job.y + 0.98 } },
-  }
-  for _, entity in ipairs(entities) do
-    if entity.valid and math.floor(entity.position.x) == job.x and math.floor(entity.position.y) == job.y
-      and entity.type ~= "resource" and entity.type ~= "character" and entity.type ~= "item-on-ground" then
-      return true
-    end
-  end
-  return false
-end
-
-function Resources.process_respawns()
-  local state = State.active(false)
-  if not state or #state.jobs.respawns == 0 then return end
-  table.sort(state.jobs.respawns, respawn_less)
-  local processed = 0
-  local index = 1
-  while index <= #state.jobs.respawns and processed < Rules.RESPAWN_BUDGET do
-    local job = state.jobs.respawns[index]
-    if job.run_id ~= state.run_id then
-      local key = job.surface_name .. ":" .. State.tile_key(job.x, job.y)
-      state.jobs.respawns_index[key] = nil
-      table.remove(state.jobs.respawns, index)
-    elseif job.due > game.tick then
-      break
-    else
-      processed = processed + 1
-      local surface = game.surfaces[job.surface_name]
-      if surface and surface.valid and not blocked(surface, job) then
-        local entity = create_resource(surface, job.x, job.y, job.name, Rules.INFINITE_AMOUNT)
-        if entity then
-          local key = job.surface_name .. ":" .. State.tile_key(job.x, job.y)
-          state.jobs.respawns_index[key] = nil
-          table.remove(state.jobs.respawns, index)
-          state.surfaces[job.surface_name].stats.infinite_created = state.surfaces[job.surface_name].stats.infinite_created + 1
-        else
-          job.due = game.tick + 60
-          index = index + 1
-        end
-      else
-        -- 不挪到别处；建筑/熔岩/新墙挡住时保留同一格任务。
-        job.due = game.tick + 60
-        index = index + 1
-      end
-    end
-  end
+  -- 2.1.25 实测事件中实体仍有效。回填同一实体，在位采矿机不会丢失 mining_target。
+  entity.amount = Rules.INFINITE_AMOUNT
+  ss.stats.infinite_refills = ss.stats.infinite_refills + 1
 end
 
 return Resources
