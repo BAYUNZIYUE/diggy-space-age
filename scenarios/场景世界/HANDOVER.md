@@ -1,10 +1,10 @@
 # 场景世界 · 交接文档
 
-> 更新时间：2026-12-30<br>
+> 更新时间：2026-12-31<br>
 > 接手对象：GPT / 其他 AI / 后续维护者  
-> 当前状态：可运行；地图 3「Diggy 地心掘进」已并入，本轮仅文档同步，未重跑隔离测试<br>
+> 当前状态：可运行；地图 3「Diggy 地心掘进」已并入，本轮按 QA 修订文档并引用 M7 日志，未重跑 Factorio<br>
 > 场景版本：`1.9.5`<br>
-> 基础自检 `tick 121`，地图 1 扩展自检 `tick 11821`；地图 3 专项 `diggy_check` 命令见第 4 节地图 3
+> 基础自检 `tick 121`，地图 1 扩展自检 `tick 11821`；地图 3 的 `diggy_check`/`diggy_perf_check`/`diggy_reload_check` 与向量对比命令见第 2、4 节
 
 ## 顶栏图标尺寸
 
@@ -219,6 +219,28 @@ Get-ChildItem -LiteralPath $src | Copy-Item -Destination $dst -Recurse -Force
   --test-arg diggy_check `
   --test-ticks 180000 `
   -c "<QA配置目录>\config.ini"
+
+& "<Factorio.exe>" `
+  --test-scenario "world151clean" `
+  --test-arg diggy_perf_check `
+  --test-ticks 7200 `
+  -c "<QA配置目录>\config.ini"
+```
+
+M7 的向量对齐、存档重载与性能摘要工具（以仓库根和 QA 目录为例，实际路径替换为本机隔离副本）：
+
+```bash
+# 1187 条 [diggy-vector] 与 Lean vectors.jsonl 逐行对齐
+python3 proofs/diggy/tools/compare_vectors.py /tmp/opencode/diggy-qa/m7/diggy-check-1.log
+
+# 无头服务器准备存档 + --test-save 重载一致性（两步自动执行）
+python3 proofs/diggy/tools/reload_verify.py \
+  --factorio /workspace/desktop/game/factorio-server/2.1.25/factorio/bin/x64/factorio \
+  --config /tmp/opencode/diggy-qa/config.ini --scenario world151clean \
+  --runtime /tmp/opencode/diggy-qa/runtime --logs /tmp/opencode/diggy-qa/m7
+
+# 可选：从性能日志时间戳汇总每 tick 墙上耗时
+python3 proofs/diggy/tools/summarize_perf.py /tmp/opencode/diggy-qa/m7/diggy-perf.log
 ```
 
 期望结果：
@@ -227,6 +249,9 @@ Get-ChildItem -LiteralPath $src | Copy-Item -Destination $dst -Recurse -Force
 [selfcheck] 全部通过
 Test passed at tick 121
 [diggy-check] 全部通过
+[diggy-perf] 全部通过
+[diggy-reload] 全部通过
+[diggy-vector-compare] OK: 1187 lines match
 ```
 
 说明：
@@ -406,24 +431,27 @@ return {
 
 ### 地图 3：Diggy 地心掘进
 
-入口 `maps/03_diggy.lua`，模块在 `maps/diggy/`，注册表仅追加 `require("maps.03_diggy")`，`ui/selfcheck.lua` 的 `expected_ids` 已为 `{ "expanse", "danger_ore", "diggy" }`。入口字段：`id="diggy"`、`name="Diggy 地心掘进"`、`order=3`、`surface_name="nauvis"`、`map_gen_preset="default"`、`reset_command="diggy-reset"`、`tests={ diggy_check = "maps.diggy.check" }`；`spawn.radius=12` 且 `allowed` 走 `Main.spawn_allowed`；`market={ spawn_offset={x=0,y=4}, fixed_center=true, repairable=true, reset_delay_ticks=5*60 }`；`economy` 开时间工资、关科技工资、开击杀（倍率 1、不乘品质、含撼地虫）；`features={ nuclear_safety=true, victory_check=false }`；`raid={ enabled=false }`（入口注释说明把 `enabled` 改为 `true` 即可开启框架突袭，本图自身威胁不依赖它）；`ui` 提供 `draw_map`、顶栏按钮 `diggy_status`（进度 `n/14000`，`insert_before="leaderboard"`）和同名面板 `maps.diggy.ui`。首局仍为以物换地，可在重置面板选择地图 3 或管理员执行 `/diggy-reset`。
+入口 `maps/03_diggy.lua`，模块在 `maps/diggy/`，注册表仅追加 `require("maps.03_diggy")`，`ui/selfcheck.lua` 的 `expected_ids` 已为 `{ "expanse", "danger_ore", "diggy" }`。入口字段：`id="diggy"`、`name="Diggy 地心掘进"`、`order=3`、`surface_name="nauvis"`、`map_gen_preset="default"`、`reset_command="diggy-reset"`、`tests={ diggy_check = "maps.diggy.check", diggy_perf_check = "maps.diggy.perf_check", diggy_reload_check = "maps.diggy.reload_check" }`；`spawn.radius=12` 且 `allowed` 走 `Main.spawn_allowed`；`market={ spawn_offset={x=0,y=4}, fixed_center=true, repairable=true, reset_delay_ticks=5*60 }`；`economy` 开时间工资、关科技工资、开击杀（倍率 1、不乘品质、含撼地虫）；`features={ nuclear_safety=true, victory_check=false }`；`raid={ enabled=false }`（入口注释说明把 `enabled` 改为 `true` 即可开启框架突袭，本图自身威胁不依赖它）；`ui` 提供 `draw_map`、顶栏按钮 `diggy_status`（进度 `n/14000`，`insert_before="leaderboard"`）和同名面板 `maps.diggy.ui`。首局仍为以物换地，可在重置面板选择地图 3 或管理员执行 `/diggy-reset`。
 
 核心玩法与当前实现：
 
 - **五星真实洞穴**：使用 Nauvis、Vulcanus、Gleba、Fulgora、Aquilo 五颗真实行星表面，五张均为无限延伸的脚本洞穴。所有新生成、提前生成和 charted/halo 区块经 `ensure_chunk` 统一清空原生实体并铺成 `out-of-map`；重建时生成出生洞（Nauvis 半径 12、其余半径 10）、前沿覆盖物、保底矿、支撑柱与市场。昼夜冻结在 `daytime=0.5`，离场恢复表面地图参数、昼夜冻结、和平模式与敌人扩张状态。地图不设固定宽高边界。
 - **首开与前沿**：`Frontier` 负责原生覆盖物登记、每格只首开一次、曼哈顿距离 1/2 两层前沿、同 tick 稳定排序和机器人防绕过（取消拆除标记，`on_robot_mined_entity` 清产出并恢复覆盖物）。Gleba 同格可叠多树加层叠石。挖掘只在首开时实体化资源与触发洞穴/威胁/熔岩/撼地虫钩子。
 - **9×9 应力与塌方**：`Stress` 使用 2×2 单元、基础半径 4 的 9×9 采样、定点整数核与旋转对称修正。普通石墙强度 5.00，范围由品质 `min(10, 5 + level)` 得 **5/6/7/8/10**；门 2.00、市场 9.00、核反应堆 4.00；石砖/石路 0.03、混凝土 0.04、精炼混凝土 0.06。`>3.30` 警示、`>3.57` 进入 150 tick（2.5 秒）倒计时，到期重算可取消，否则按 16 倍扩散回填覆盖物；资源、支撑物与大型 SA 敌人保留，清场前调用 `nuclear_safety.cool()`。绿洲房由 `Caverns.room_is_stable` 永久稳定。
-- **矿脉与无限矿**：`Resources` 按种子和坐标哈希生成 48×48 单元普通矿脉，首开时显影；Nauvis 为基准，其余四星普通矿的出现频率、脉宽（size）与储量均乘 **0.17**；出生保底矿、特殊发现与无限矿点豁免。每星各有一处距离出生点 80～112 格的无限矿：Nauvis 原油与 Vulcanus 硫酸泉为原生 infinite；Gleba 5×5 石、Fulgora 5×5 废料、Aquilo 锂盐水初始 300000；三者及 Aquilo 在 `on_resource_depleted` 事件中直接把 `event.entity.amount` 回填为 300000，不做延迟重建，在位采矿机无需重新找目标。原生原油/硫酸泉不走回填。
-- **洞穴事件与威胁**：`Caverns` 实现深度 25 后 0.5% 宝箱（木/铁/钢分档）、深度 30 后 2% 蛇形洞（长 12～40、宽 3、末端 40% 出半径 6～14 房间）、房间类型（空房 50、虫巢 30 深度 40、宝库 15 深度 50、绿洲 8 深度 60）、虫巢/宝库房 1～3 只沙虫守卫，最后守卫死亡 15 秒后按真实应力稀疏塌方。`Threats` 实现非 Vulcanus 深度 40 后 2% 挖掘刷怪（5 秒「地面震动」预警，按深度与进化因子分档，挖掘不增进化）、48×48 机器噪音（每 300 tick 扫描、阈值 24、每表面攻击间隔至少 90 秒、最近裸露岩面 40 格内出兵，效率模块降噪/速度模块增噪，高噪音增强波次规模）。
-- **Vulcanus 熔岩与撼地虫**：`Lava` 在祝融深度 30 后 0.6% 生成熔岩池（初始半径 1，中心 lava-hot），预警 3 秒后每 30 tick 扩散 8～12 格；石墙/门/市场/自然岩石/树/水体阻挡，角色传安全干地，建筑清除且热反应堆先降温，相邻熔岩的 offshore-pump 拒绝放置或移除并退款；停止扩散 10 分钟后逆序恢复原地板与 50% 原矿。`Demolishers` 在祝融深度 ≥64、256 格开放面积、最窄通道 ≥12、距其他撼地虫 ≥128、空闲 3×3 区块且过 90 秒唤醒冷却时按 0.4% 概率 5 秒预警，深度 64/300/800 分小/中/大；唤醒时开半径 8 腔室、`create_territory` 固定 3×3 home、`create_segmented_unit` 生成真实单位，**不扩张领地**；speaker 在 home 内虫头 96 格内选震源、震源 32 格内选前沿岩石，用 `enraged_at_target` AI 引导，岩石毁坏或震源被毁后换目标/巡逻；死亡清理领地和状态，击杀奖励由框架结算。
-- **七类科技包通关与 UI**：`Victory` 每 60 tick 汇总所有表面（含太空平台）的 `get_output_count`，目标红/绿/蓝/冶金/电磁/农业/低温瓶各 2000（合计 14000）；快照倒退只计异常不累加；七项同时达标且 `Stats.is_muted()==false` 时调用 `Milestones.achieve("victory", tick)` 一次。`features.victory_check=false` 隐藏通用科技检测按钮；顶栏 `diggy_status` 与面板显示进度、采样与异常；`ui.draw_map` 分段介绍当前地图，不覆盖公共双标签页。
+- **矿脉与无限矿**：`Resources` 按种子和坐标哈希生成 48×48 单元普通矿脉，首开时显影；Nauvis 为基准，其余四星普通矿的出现频率、脉宽（size）与储量均乘 **0.17**；出生保底矿、特殊发现与无限矿点豁免；特殊发现为 Nauvis 原油（深度≥120）、Vulcanus 硫酸泉（≥30）、Gleba 铁/铜层叠石与玉玛果/果冻茎、Fulgora 遗迹宝库（≥25）、Aquilo 冰山与锂盐水（≥80），**Nauvis 铀矿属普通矿池（深度≥250、权重 5）而非特殊发现**。每星各有一处距离出生点 80～112 格的无限矿：Nauvis 原油与 Vulcanus 硫酸泉为原生 infinite；Gleba 5×5 石、Fulgora 5×5 废料、Aquilo 锂盐水初始 300000；三者及 Aquilo 在 `on_resource_depleted` 事件中直接把 `event.entity.amount` 回填为 300000，不做延迟重建，在位采矿机无需重新找目标。原生原油/硫酸泉不走回填。
+- **洞穴事件与威胁**：`Caverns` 实现深度 25 后 0.5% 宝箱（木/铁/钢分档）、深度 30 后 2% 蛇形洞（长 12～40、宽 3、末端 40% 出半径 6～14 房间）、房间类型（空房 50、虫巢 30 深度 40、宝库 15 深度 50、绿洲 8 深度 60）、虫巢/宝库房 1～3 只沙虫守卫，最后守卫死亡 15 秒后按真实应力稀疏塌方。`Threats` 实现非 Vulcanus 深度 40 后 2% 挖掘刷怪（5 秒「地面震动」预警，按深度与进化因子分档，挖掘不增进化）、48×48 机器噪音（每 300 tick 扫描、阈值 24、每表面攻击间隔至少 90 秒、最近裸露岩面 40 格内出兵，效率模块降噪/速度模块增噪，高噪音增强波次规模）；Vulcanus 的挖掘震动与噪音波均不刷普通虫，只走撼地虫条件。
+- **Vulcanus 熔岩与撼地虫**：`Lava` 在祝融深度 30 后 0.6% 生成熔岩池（初始 **3×3、9 格**，中心 `lava-hot`，受阻格跳过），预警 3 秒后每 30 tick 扩散一圈、目标 8～12 格（按种子抽取；候选空间不足时按实际格数截断，无候选格或单圈不足 8 格时停止扩散进入冷却）；石墙/门/市场/自然岩石/树/水体阻挡，角色传安全干地，建筑清除且热反应堆先降温，相邻熔岩的 offshore-pump 拒绝放置或移除并退款；停止扩散 10 分钟后逆序恢复原地板与 50% 原矿。`Demolishers` 在祝融深度 ≥64、256 格开放面积、最窄通道 ≥12（当前实现为中心点沿水平/垂直正交方向连续开放长度的较小值，属局部近似）、距其他撼地虫 ≥128、空闲 3×3 区块且过 90 秒唤醒冷却时按 0.4% 概率 5 秒预警，深度 64/300/800 分小/中/大；唤醒时开半径 8 腔室、`create_territory` 固定 3×3 home、`create_segmented_unit` 生成真实单位，**不扩张领地**；speaker 在 home 内虫头 96 格内选震源、震源 32 格内选前沿岩石，用 `enraged_at_target` AI 引导，岩石毁坏或震源被毁后换目标/巡逻；死亡清理领地和状态，击杀奖励由框架结算。
+- **七类科技包通关与 UI**：`Victory` 每 60 tick 汇总所有表面（含太空平台）的 `get_output_count`，目标红/绿/蓝/冶金/电磁/农业/低温瓶各 2000（合计 14000）；快照倒退只计异常不累加；`get_output_count` 统计所有机器消耗而非限定实验室，回收机回收科技包路径尚未验证（存在回收配方、2.1.25 脚本中未能让回收机消费），若可行会计入，属已知边界；七项同时达标且 `Stats.is_muted()==false` 时调用 `Milestones.achieve("victory", tick)` 一次。`features.victory_check=false` 隐藏通用科技检测按钮；顶栏 `diggy_status` 与面板显示进度、采样与异常；`ui.draw_map` 分段介绍当前地图，不覆盖公共双标签页。
 - **重置与切图**：重建入口 `Main.rebuild` 写 `storage.run.diggy`，生成五星出生洞并设 force spawn；`Main.leave` 恢复表面参数、昼夜冻结、敌人扩张并清理各模块渲染/任务；`Main.ensure_loaded`/`State.rebind` 只重绑缓存；同图重开清空 `opened`、任务队列、熔岩池、撼地虫与通关快照，保留历史榜单。
 
 测试与自检（隔离副本命令沿用第 2 节）：
 
-- 注册测试名 `diggy_check` 映射到 `maps.diggy.check`，由 `maps/init.lua` 收集、`control.lua` 按 `--test-arg` 分发；完整专项验收命令为 `--test-scenario world151clean --test-arg diggy_check --test-ticks 180000`，期望日志出现 `[diggy-check] 全部通过` 与 `Test passed at tick ...`。
-- 基础自检命令仍为 `--test-scenario world151clean --test-arg selfcheck --test-ticks 7200`，期望 `[selfcheck] 全部通过` 与 `Test passed at tick 121`；其 `expected_ids` 已含三张地图，但只做注册/枚举回归，Diggy 玩法与切图由 `diggy_check` 覆盖。
-- `diggy_check` 覆盖注册与入口配置、五星出生洞/市场/昼夜冻结、17% 与豁免、首开幂等/机器人防绕过/两层前沿、定点应力与塌方/核安全/保留对象、无限矿点及 Gleba 真实采矿机采空后同实体回填 300000 并继续工作、宝箱/蛇形洞/房间/守卫/绿洲、震动刷怪与噪音、熔岩扩散/阻挡/转移/泵拒绝/10 分钟恢复 50% 原矿、撼地虫空间门槛/固定 home/speaker 引导/死亡清理、七类科技包通关与真实实验室 output 验证、面板/顶栏/`draw_map`、同图重开、切回 Expanse 的参数恢复、`storage.run.diggy` schema 与可序列化检查。另建议回归 `nuclear_check`、`cleanup_check` 与既有两图测试；本轮文档同步未执行 Factorio 测试。
+- 入口 `tests` 注册三个测试名（由 `maps/init.lua` 收集、`control.lua` 按 `--test-arg` 分发）：`diggy_check = "maps.diggy.check"`、`diggy_perf_check = "maps.diggy.perf_check"`、`diggy_reload_check = "maps.diggy.reload_check"`。
+- `diggy_check`：命令 `--test-scenario world151clean --test-arg diggy_check --test-ticks 180000`，期望 `[diggy-check] 全部通过` 与 `Test passed at tick ...`。覆盖注册与入口配置、五星出生洞/市场/昼夜冻结、17% 与豁免、首开幂等/机器人防绕过/两层前沿、定点应力与塌方/核安全/保留对象、无限矿点及 Gleba 真实采矿机采空后同实体回填 300000 并继续工作、宝箱/蛇形洞/房间/守卫/绿洲、震动刷怪与噪音、熔岩扩散/阻挡/转移/泵拒绝/10 分钟恢复 50% 原矿、撼地虫空间门槛/固定 home/speaker 引导/死亡清理、七类科技包通关与真实实验室 output 验证、面板/顶栏/`draw_map`、同图重开、切回 Expanse 的参数恢复、`storage.run.diggy` schema 与可序列化检查。
+- **向量对齐**：`diggy_check` 开头还会输出 1187 行 `[diggy-vector] {...}`（`maps/diggy/vectors.lua`，直接调用生产纯函数），与 Lean 权威向量 `proofs/diggy/vectors/vectors.jsonl`（SHA-256 `2df051fcc5875f2be430d45321a0c499d554ae3a95dcdaf1b865d2fe6aa1dcca`）逐行对齐。用法：`python3 proofs/diggy/tools/compare_vectors.py <diggy-check.log>`（可选第二参数指定向量文件）。M7 实测 exit 0：`[diggy-vector-compare] OK: 1187 lines match .../vectors.jsonl`；分类计数 `kernel_summary` 6、`kernel` 1152、`quality` 5、`stress` 9、`frontier` 4、`first_open` 2、`victory` 9。
+- **性能/边界**：`diggy_perf_check` 命令 `--test-scenario world151clean --test-arg diggy_perf_check --test-ticks 7200`。M7 实测 exit 0：从 y=700 沿 x=500..520、x=2035..2055 连续开凿，两段均 `opened=21`（跨 512/2048 无硬边界）；随后在 2512..2543 构造 1024 格、4 个 chunk、初始队列 1024 的挖掘任务，按每 tick 128 格预算在 8 tick 排空（tick 45..52，processed=1024），日志 `[diggy-perf] 全部通过 tiles=1024 chunks=4 queue_initial=1024 processed=1024 ticks=8 budget=128`、`Test passed at tick 53`。`proofs/diggy/tools/summarize_perf.py <diggy-perf.log>` 从日志时间戳换算：总排空 1923 ms、构造阶段 173 ms、边界阶段 71 ms（仅日志时间，不代表自然游玩 UPS）。
+- **存档重载**：`diggy_reload_check` 需两步：无头服务器 `--start-server-load-scenario world151clean` 经 stdin 控制台调用 `maps.diggy.reload_check.start_prepare()` 构造有状态局面并 `game.server_save("diggy-m7-reload")`，再用 `--test-save <save> --test-arg diggy_reload_check --test-ticks 3600` 重载。自动脚本：`python3 proofs/diggy/tools/reload_verify.py --factorio <Factorio.exe> --config <config.ini> --scenario world151clean --runtime <写数据目录> --logs <日志目录>`。M7 实测 exit 0：准备存档 tick=62（opened_nauvis=745、covers_nauvis=313、rooms=2、digs=1、collapses=30、lava_jobs=1）；重载瞬时 `load-snapshot ok opened_nauvis=745 covers=1282 rooms=2 guards=1 lava_pools=1 homes=1`，随后 `victory reload ready/achieved + once-record ok`、`dig reload queued-once ok`、`tasks reload ok collapse_tiles=1 lava_waves=1 pool_tiles=21 home_chunks=9`、`[diggy-reload] 全部通过`、`Test passed at tick 243`。
+- 基础自检命令仍为 `--test-scenario world151clean --test-arg selfcheck --test-ticks 7200`，期望 `[selfcheck] 全部通过` 与 `Test passed at tick 121`；其 `expected_ids` 已含三张地图，但只做注册/枚举回归，Diggy 玩法与切图由 `diggy_check` 覆盖。另建议回归 `nuclear_check`、`cleanup_check` 与既有两图测试；上述 M7 结果引用 `/tmp/opencode/diggy-qa/m7/` 与 QA 最终日志，本轮文档修订未重跑 Factorio。
 
 已知近似与限制：
 
@@ -433,11 +461,12 @@ return {
 - **撼地虫为近似引导**：通过脚本周期设置原生 `enraged_at_target` AI 引导到指定岩石，不是新增寻路系统；固定 3×3 home、不扩领地，不能精细限定只啃某类墙，也没有新增动画/攻击原型。
 - **5h 主星选择未做**：用户已确认「选星球发展、5h 重选」暂缓，`focus.lua` 不存在，`state.focus` 仅为预留空表；没有主星普通矿 ×1.25，也没有 30 秒无限矿重生（无限矿直接回填）。
 - **外星 17% 口径**：只作用于 Vulcanus/Gleba/Fulgora/Aquilo 四星普通矿脉的频率、脉宽与储量；出生保底、特殊发现与无限矿豁免；Nauvis 基准为 1.0，不套用主星倍率。
+- **回收机口径**：`get_output_count` 统计所有机器消耗而非限定实验室；回收机回收科技包的路径尚未验证（存在回收配方、2.1.25 脚本中未能让回收机消费），若游戏内可行会计入通关消耗，属已知边界。
 - **公共通关文案**：「场景世界」公共页仍固定展示框架默认的科研产能 44 级 / 采矿产能 222 级；Diggy 用自绘当前地图页、面板与 `desc` 说明本图以七类科技包实际消耗 14000 为准，并隐藏通用科技检测按钮。
 - **突袭默认关闭**：为避免与挖掘刷怪、噪音、撼地虫叠加，入口暂设 `raid={enabled=false}`；需要框架定时突袭时把 `enabled` 改为 `true`，未在真实多人长局中验证该组合的平衡。
-- **未验证项**：测试为无头隔离验证，未做真实多客户端联机、逐像素 UI 截图与长期平衡/性能验收（如距离出生点 512/2048 格连续挖掘）。
+- **未验证项**：测试为无头隔离验证，未做真实多客户端联机、逐像素 UI 截图与长期自然游玩平衡/性能验收；M7 已通过 `diggy_perf_check` 验证 x=500..520 与 x=2035..2055 连续开凿及 1024 格分帧排空，通过 `diggy_reload_check`/`reload_verify.py` 验证存档重载 tick 243 与 `compare_vectors.py` 验证 1187 条向量逐行一致（详见测试与自检）。
 
-版本与更新记录：本轮只改文档（`README.md`、`HANDOVER.md`、`maps/README.md`），未改任何 `.lua`，`config.lua` 的 `Config.version` 仍为 `1.9.5`，场景面板右下角显示仍为 1.9.5。因此**本次不升版本号到 1.9.6**，只在文档中记录地图 3 已并入当前 1.9.5 代码库；若正式发版决定标为 1.9.6，需要另行把 `Config.version` 改为 `1.9.6` 并同步场景页/测试期望与文档版本说明。
+版本与更新记录：地图 3 接入只改文档（本 QA 轮修订 `README.md`、`HANDOVER.md`；此前同步也小改 `maps/README.md`），未改任何 `.lua`，`config.lua` 的 `Config.version` 仍为 `1.9.5`，场景面板右下角显示仍为 1.9.5。因此**本次不升版本号到 1.9.6**，只在文档中记录地图 3 已并入当前 1.9.5 代码库；若正式发版决定标为 1.9.6，需要另行把 `Config.version` 改为 `1.9.6` 并同步场景页/测试期望与文档版本说明。
 
 ## 5. 目录与关键文件
 
@@ -481,7 +510,11 @@ return {
       demolishers.lua        撼地虫唤醒门槛、固定 3×3 home、speaker 引导与死亡清理
       victory.lua            七类科技包 output 采样、异常记录与自动 Milestones.achieve
       ui.lua                 draw_map、顶栏 n/14000 进度按钮与科技包状态面板
-      check.lua              diggy_check 专项、跨图切换与同图重开验证
+      check.lua              diggy_check 专项、跨图切换、同图重开与开局向量输出
+      perf_check.lua         diggy_perf_check：512/2048 边界连续开凿与 1024 格分帧队列性能
+      reload_check.lua       diggy_reload_check：无头服务器准备存档 + 重载语义/任务一致性
+      vectors.lua            向 logs 输出 1187 条 [diggy-vector] 供 Lean 向量对齐
+  proofs/diggy/tools/        compare_vectors.py / reload_verify.py / summarize_perf.py（仓库根 proofs 下，非场景代码）
     common.lua               多地图共用 UI 定义（目前基本为空）
     ui_loader.lua            在 control.lua 解析期加载地图 UI 模块
     README.md                新增地图说明
@@ -952,7 +985,7 @@ Config.reset.countdown_ticks = 5 * 60
 - 同图连续重开
 - 通关按钮、地图专属按钮/面板、里程碑公告关闭按钮
 - 初始物品、多人重生落点不重复
-- 地图 3 注册与枚举：`expected_ids` 为 `expanse/danger_ore/diggy`，注册顺序、`order=3`、`default` 预设、`diggy_check` 测试注册由基础 selfcheck/`diggy_check` 核对；Diggy 玩法、五星洞穴、应力塌方、无限矿、洞穴事件、威胁噪音、熔岩/撼地虫、七类科技包通关、面板/顶栏与切图恢复由 `diggy_check` 单独覆盖（见第 4 节地图 3）
+- 地图 3 注册与枚举：`expected_ids` 为 `expanse/danger_ore/diggy`，注册顺序、`order=3`、`default` 预设、三项测试注册（`diggy_check`/`diggy_perf_check`/`diggy_reload_check`）由基础 selfcheck 与专项测试核对；Diggy 玩法、五星洞穴、应力塌方、无限矿、洞穴事件、威胁噪音、熔岩/撼地虫、七类科技包通关、面板/顶栏与切图恢复由 `diggy_check` 覆盖，512/2048 边界与 1024 格分帧队列由 `diggy_perf_check` 覆盖，存档重载一致性由 `diggy_reload_check` + `reload_verify.py` 覆盖，1187 条生产纯函数向量由 `compare_vectors.py` 与 Lean `vectors.jsonl` 对齐（见第 4 节地图 3）
 
 新增功能时，建议在 `ui/selfcheck.lua` 对应 `check_*` 函数里加断言；Diggy 相关改动优先补 `maps/diggy/check.lua`。
 
@@ -1076,6 +1109,14 @@ Config.reset.countdown_ticks = 5 * 60
 ---
 
 ## 附录 A：最近改动记录
+
+### 2026-12-31 · Diggy 文档 QA 修订（M7 测试与代码口径）
+
+- 修正 README 的 Nauvis 特殊发现：`Rules.SPECIALS.nauvis` 只有 `crude-oil`（深度≥120），`uranium-ore` 属于普通矿池（`min_depth=250`、`weight=5`）。
+- HANDOVER 入口 `tests` 补齐 `diggy_perf_check = "maps.diggy.perf_check"`、`diggy_reload_check = "maps.diggy.reload_check"`；目录补充 `perf_check.lua`/`reload_check.lua`/`vectors.lua` 与 `proofs/diggy/tools/`。
+- README/HANDOVER 增补 M7 验证用法与实测摘要（引用 `/tmp/opencode/diggy-qa/m7/` 与 QA 日志）：`diggy_perf_check`（x=500..520、2035..2055 y=700 各 opened=21；1024 格 4 chunk 队列 8 tick 排空，每 tick 预算 128，排空日志耗时 1923 ms，`Test passed at tick 53`）；`diggy_reload_check` / `proofs/diggy/tools/reload_verify.py`（准备存档 tick=62，重载 `load-snapshot ok`、待挖/塌方/熔岩/通关/home 单次结算，`Test passed at tick 243`）；`proofs/diggy/tools/compare_vectors.py`（1187 条 `[diggy-vector]` 对齐 Lean `vectors.jsonl`，exit 0）。
+- 澄清 Vulcanus 的挖掘震动与噪音波均不刷普通虫、只走撼地虫条件；熔岩池初始为 3×3（9 格）且空间不足会截断/提前停止；撼地虫「最窄通道 ≥12」注明为中心点正交方向局部近似；补充回收机统计口径为已知边界。
+- 版本仍保持 `1.9.5`（本轮只改 `README.md`、`HANDOVER.md`，未改 Lua、未升版本）；未做项仍为真实多客户端联机、逐像素 UI 截图与长期自然游玩平衡验收。
 
 ### 2026-12-30 · 地图 3「Diggy 地心掘进」文档同步
 
