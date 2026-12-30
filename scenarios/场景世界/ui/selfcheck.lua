@@ -107,7 +107,7 @@ local function click(player, name)
   send(player, "on_gui_click", node(player, name))
 end
 
-local expected_ids = { "expanse", "danger_ore" }
+local expected_ids = { "expanse", "danger_ore", "diggy" }
 
 local function check_registry()
   check(#Config.presets == #expected_ids, "地图数量错误")

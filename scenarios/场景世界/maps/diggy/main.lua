@@ -1,0 +1,84 @@
+-- Diggy：重建/离场组合与分帧主流程。
+local Event = require("utils.event")
+local Rules = require("maps.diggy.rules")
+local State = require("maps.diggy.state")
+local Generator = require("maps.diggy.generator")
+local Frontier = require("maps.diggy.frontier")
+local Resources = require("maps.diggy.resources")
+
+local Main = {}
+
+function Main.rebuild(r)
+  local nauvis = assert(game.surfaces.nauvis, "Diggy：找不到 Nauvis")
+  local seed = nauvis.map_gen_settings.seed or game.default_map_gen_settings.seed or 1
+  local state = State.new(storage.run, seed)
+  Resources.init(state)
+  Generator.bind(state)
+
+  state.saved_settings.enemy_expansion_enabled = game.map_settings.enemy_expansion.enabled
+  game.map_settings.enemy_expansion.enabled = false
+
+  local force = game.forces.player
+  local spawn = { x = 0.5, y = 0.5 }
+  for _, name in ipairs(Rules.PLANET_ORDER) do
+    local surface = game.surfaces[name]
+    if not surface then
+      local planet = assert(game.planets[name], "Diggy：缺少行星 " .. name)
+      surface = planet.surface or planet.create_surface()
+    end
+    assert(surface and surface.valid, "Diggy：表面创建失败 " .. name)
+    Generator.configure_surface(state, name, surface)
+    Generator.generate_spawn_chunks(surface)
+    Generator.build_spawn_terrain(surface, name)
+    Frontier.build_spawn_frontier(surface, name)
+    Resources.populate_spawn(surface, name)
+    force.set_spawn_position(spawn, surface)
+  end
+
+  r.spawn = { x = spawn.x, y = spawn.y }
+  r.surface = nauvis
+  log(string.format("[diggy] 重建 tick=%d run=%d seed=%d 五星出生洞=N12/other10",
+    game.tick, state.run_id, state.seed))
+  return nauvis
+end
+
+function Main.leave()
+  local run = storage.run
+  local state = run and run.diggy
+  if not state then return end
+  for _, name in ipairs(Rules.PLANET_ORDER) do Generator.restore_surface(state, name) end
+  if state.saved_settings and state.saved_settings.enemy_expansion_enabled ~= nil then
+    game.map_settings.enemy_expansion.enabled = state.saved_settings.enemy_expansion_enabled
+  end
+  Generator.unbind()
+  -- M2：stress/caverns/lava/demolishers 在这里清渲染与本地缓存；清图仍归框架。
+end
+
+function Main.ensure_loaded()
+  local state = State.current()
+  if not state then return false end
+  -- 只重绑模块缓存；不得重新生成区块、市场、矿点或发首开奖励。
+  Generator.bind(state)
+  return true
+end
+
+function Main.spawn_allowed(x, y)
+  return Generator.spawn_allowed(x, y)
+end
+
+Event.on_nth_tick(1, function()
+  local state = State.active(false)
+  if not state then return end
+  Frontier.process_restores()
+  Frontier.process(Rules.DIG_BUDGET)
+  Resources.process_respawns()
+  -- M2 挂点：stress.process → liquids.process → rumbles.process。
+end)
+
+Event.on_load(function()
+  Main.ensure_loaded()
+end)
+
+Event.add(defines.events.on_resource_depleted, Resources.on_resource_depleted)
+
+return Main

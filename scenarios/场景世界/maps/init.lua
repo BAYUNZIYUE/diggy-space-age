@@ -14,6 +14,7 @@
 local list = {
   require("maps.01_expanse"),
   require("maps.02_danger_ore"),
+  require("maps.03_diggy"),
 }
 
 local Maps = {
