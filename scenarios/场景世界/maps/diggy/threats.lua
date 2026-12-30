@@ -12,7 +12,9 @@ local function tile_key(x, y) return State.tile_key(x, y) end
 
 local PACKS = {
   nauvis = {
-    { "small-biter", "small-spitter" }, { "medium-biter", "medium-spitter" }, { "big-biter", "big-spitter" },
+    { "small-biter", "small-spitter", "small-worm-turret" },
+    { "medium-biter", "medium-spitter", "medium-worm-turret" },
+    { "big-biter", "big-spitter", "big-worm-turret" },
   },
   gleba = {
     { "small-wriggler-pentapod", "small-strafer-pentapod" },

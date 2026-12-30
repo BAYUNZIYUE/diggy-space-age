@@ -393,26 +393,38 @@ local function fill_tile(state, surface, x, y)
   return Frontier.make_wall(surface, x, y, true)
 end
 
-local function spread_cells(state, surface, job)
-  local cells, seen = {}, {}
-  local base = C.BASE_RADIUS
-  for oy = -base, base do
-    for ox = -base, base do
-      local weight = Stress.mask_weight(base, ox, oy)
+function Stress.spread_offsets(radius)
+  local base = radius or C.BASE_RADIUS
+  local offsets = {}
+  for dv = -base, base do
+    for du = -base, base do
+      local weight = Stress.mask_weight(base, du * 2, dv * 2)
       if weight > 0 then
-        local cx = 2 * math.floor((job.x + ox) / 2)
-        local cy = 2 * math.floor((job.y + oy) / 2)
-        local key = State.tile_key(cx, cy)
-        if not seen[key] then
-          seen[key] = true
-          local score = Stress.compute_cell(surface, cx, cy)
-          -- score >= 3.57 - (weight/140)*16，全部用整数比较。
-          if (C.COLLAPSE_CENTI * C.MICRO - score) * masks[base].sum
-            <= weight * C.SPREAD_FACTOR * 100 * C.MICRO then
-            cells[#cells + 1] = { x = cx, y = cy }
-          end
-        end
+        offsets[#offsets + 1] = { du = du, dv = dv, weight = weight, dx = du * 2, dy = dv * 2 }
       end
+    end
+  end
+  table.sort(offsets, function(a, b)
+    if a.dv ~= b.dv then return a.dv < b.dv end
+    return a.du < b.du
+  end)
+  return offsets
+end
+
+function Stress.spread_condition(weight, neighbor_score)
+  local base = C.BASE_RADIUS
+  return (C.COLLAPSE_CENTI * C.MICRO - neighbor_score) * masks[base].sum
+    <= weight * C.SPREAD_FACTOR * 100 * C.MICRO
+end
+
+-- 2×2 单元按中心核采样：相邻单元中心偏移为 (2du,2dv)，天然满足旋转/镜像对称。
+local function spread_cells(state, surface, job)
+  local cells = {}
+  for _, offset in ipairs(Stress.spread_offsets(C.BASE_RADIUS)) do
+    local cx, cy = job.x + offset.dx, job.y + offset.dy
+    local score = Stress.compute_cell(surface, cx, cy)
+    if Stress.spread_condition(offset.weight, score) then
+      cells[#cells + 1] = { x = cx, y = cy }
     end
   end
   table.sort(cells, function(a, b)
@@ -421,6 +433,7 @@ local function spread_cells(state, surface, job)
   end)
   return cells
 end
+Stress.spread_cells = spread_cells
 
 function Stress.execute_job(state, job)
   remove_collapse_job(state, job)

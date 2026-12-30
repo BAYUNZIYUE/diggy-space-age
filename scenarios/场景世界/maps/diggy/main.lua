@@ -47,6 +47,7 @@ function Main.rebuild(r)
 
   r.spawn = { x = spawn.x, y = spawn.y }
   r.surface = nauvis
+  state.prune_pending = true -- 市场 after-rebuild 清障完成后在首个 idle tick 清理失效覆盖记录。
   log(string.format("[diggy] 重建 tick=%d run=%d seed=%d 五星出生洞=N12/other10",
     game.tick, state.run_id, state.seed))
   return nauvis
@@ -83,6 +84,10 @@ end
 Event.on_nth_tick(1, function()
   local state = State.active(false)
   if not state then return end
+  if state.prune_pending then
+    Frontier.prune_invalid_covers(state)
+    state.prune_pending = false
+  end
   Frontier.process_restores()
   Frontier.process(Rules.DIG_BUDGET)
   Stress.process()

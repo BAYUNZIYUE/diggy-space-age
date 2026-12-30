@@ -88,6 +88,7 @@ local function room_kind(state, surface_name, x, y, d)
   end
   return entries[#entries].kind
 end
+Caverns.room_kind = room_kind
 
 function Caverns.serpent_plan(state, surface_name, x, y, force)
   local d = depth(x, y)
@@ -140,22 +141,40 @@ local function worm_name(d)
   return "small-worm-turret"
 end
 
-local function find_room_position(surface, room, name, attempt)
-  local angle = Hash.unit(0, surface.name, room.x + attempt, room.y, "room-pos-angle") * math.pi * 2
-  local distance = room.radius * (0.25 + 0.5 * Hash.unit(0, surface.name, room.x, room.y + attempt, "room-pos-dist"))
-  local pos = {
+local function in_room_circle(room, x, y)
+  local tx, ty = math.floor(x) - room.x, math.floor(y) - room.y
+  return tx * tx + ty * ty <= room.radius * room.radius
+end
+
+local function find_room_position(state, surface, room, name, attempt)
+  local angle = Hash.unit(state.seed, surface.name, room.x + attempt, room.y, "room-pos-angle") * math.pi * 2
+  local distance = room.radius * (0.25 + 0.5 * Hash.unit(state.seed, surface.name, room.x, room.y + attempt, "room-pos-dist"))
+  local target = {
     x = room.x + 0.5 + math.cos(angle) * distance,
     y = room.y + 0.5 + math.sin(angle) * distance,
   }
-  local ok = surface.find_non_colliding_position(name, pos, 4, 0.5)
-  return ok or pos
+  local ok = surface.find_non_colliding_position(name, target, 4, 0.5)
+  if ok and in_room_circle(room, ok.x, ok.y) then return ok end
+  -- 所有房内实体落点限定在已开凿房间圆内；无法在原位放下的实体仍由脚本创建在圆内。
+  return target
 end
+
+local function spawner_for(surface_name, x, y, d)
+  if surface_name == "gleba" then
+    return d >= 200 and "gleba-spawner" or "gleba-spawner-small"
+  elseif surface_name ~= "vulcanus" then
+    return (x + y) % 2 == 0 and "biter-spawner" or "spitter-spawner"
+  end
+  return nil
+end
+Caverns.spawner_for = spawner_for
 
 local function register_room(state, surface, room)
   local id = #state.rooms + 1
   local record = {
     id = id, surface_name = surface.name, x = room.x, y = room.y, radius = room.radius,
-    kind = room.kind, guards = {}, collapse_scheduled = false, guards_dead_tick = nil,
+    kind = room.kind, stable = room.kind == "oasis", guards = {},
+    collapse_scheduled = false, guards_dead_tick = nil,
   }
   state.rooms[id] = record
   local ss = state.surfaces[surface.name]
@@ -169,7 +188,7 @@ local function register_room(state, surface, room)
         tiles[#tiles + 1] = { name = "water", position = { x = room.x + dx, y = room.y + dy } }
       end
     end
-    surface.set_tiles(tiles, true)
+    surface.set_tiles(tiles, false, false)
     surface.create_entity { name = "fish", position = { x = room.x - 0.5, y = room.y + 0.5 }, force = "neutral" }
     surface.create_entity { name = "fish", position = { x = room.x + 1.5, y = room.y - 0.5 }, force = "neutral" }
     return record
@@ -179,15 +198,10 @@ local function register_room(state, surface, room)
     local chest_plan = Caverns.chest_plan(state, surface.name, room.x, room.y, true)
     Caverns.spawn_chest(state, surface, room.x, room.y, chest_plan)
   elseif room.kind == "nest" then
-    local spawner
-    if surface.name == "gleba" then
-      spawner = depth(room.x, room.y) >= 200 and "gleba-spawner" or "gleba-spawner-small"
-    elseif surface.name ~= "vulcanus" then
-      spawner = (room.x + room.y) % 2 == 0 and "biter-spawner" or "spitter-spawner"
-    end
+    local spawner = spawner_for(surface.name, room.x, room.y, depth(room.x, room.y))
     if spawner then
       surface.create_entity {
-        name = spawner, position = find_room_position(surface, room, spawner, 1),
+        name = spawner, position = find_room_position(state, surface, room, spawner, 1),
         force = "enemy", raise_built = false,
       }
     end
@@ -197,7 +211,7 @@ local function register_room(state, surface, room)
     local count = 1 + math.floor(Hash.unit(state.seed, surface.name, room.x, room.y, "room-guard-count") * 3)
     local name = worm_name(depth(room.x, room.y))
     for i = 1, count do
-      local pos = find_room_position(surface, room, name, 10 + i)
+      local pos = find_room_position(state, surface, room, name, 10 + i)
       local guard = surface.create_entity { name = name, position = pos, force = "enemy", raise_built = false }
       if guard then
         record.guards[#record.guards + 1] = guard
@@ -232,7 +246,7 @@ function Caverns.apply_serpent(state, surface, plan)
   ss.stats.serpent_caves = ss.stats.serpent_caves + 1
   local room = nil
   if plan.room then
-    room = Caverns.create_room(state, surface, plan.room.x, plan.room.y, plan.room.radius, plan.room.kind, false)
+    room = Caverns.create_room(state, surface, plan.room.x, plan.room.y, plan.room.radius, plan.room.kind, true)
   end
   return carved, room
 end

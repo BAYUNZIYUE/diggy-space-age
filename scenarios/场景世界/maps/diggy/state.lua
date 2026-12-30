@@ -65,6 +65,7 @@ function State.new(run, seed)
     demolishers = { entries = {}, next_id = 0, last_awaken = {}, last_guidance = -1 },
     noise = { last_scan = 0, by_surface = {} },
     victory = { last = {}, achieved = false, ready = false, anomalies = 0, last_tick = -1 },
+    prune_pending = false,
     saved_settings = { surfaces = {} },
   }
   for _, name in ipairs(Rules.PLANET_ORDER) do
@@ -163,6 +164,10 @@ function State.rebind(state)
   for _, entry in ipairs(Rules.VICTORY.ITEMS) do
     state.victory.last[entry.pack] = state.victory.last[entry.pack] or 0
   end
+  state.prune_pending = state.prune_pending == true
+  for _, room in ipairs(state.rooms) do
+    if room.stable == nil then room.stable = room.kind == "oasis" end
+  end
   state.noise = state.noise or {}
   state.noise.by_surface = state.noise.by_surface or {}
   state.noise.last_scan = state.noise.last_scan or 0
@@ -247,7 +252,7 @@ function State.assert_valid(state)
           assert(cover.entity == nil, "Diggy 待恢复覆盖物仍持有实体")
         else
           assert(cover.entity and cover.entity.valid and cover.entity.name == cover.name,
-            "Diggy 覆盖物实体无效：" .. name .. ":" .. key)
+            "Diggy 覆盖物实体无效：" .. name .. ":" .. key .. " name=" .. tostring(cover.name))
         end
       end
     end
@@ -314,8 +319,9 @@ function State.assert_valid(state)
   end
   assert(type(state.victory) == "table" and type(state.victory.last) == "table"
     and type(state.victory.achieved) == "boolean" and type(state.victory.ready) == "boolean"
-    and type(state.victory.anomalies) == "number" and type(state.victory.last_tick) == "number",
-    "Diggy 消耗通关状态错误")
+    and type(state.victory.anomalies) == "number" and type(state.victory.last_tick) == "number"
+    and type(state.prune_pending) == "boolean",
+    "Diggy 消耗通关/清障状态错误")
   for _, entry in ipairs(Rules.VICTORY.ITEMS) do
     assert(type(state.victory.last[entry.pack]) == "number" and state.victory.last[entry.pack] >= 0,
       "Diggy 科技包快照错误：" .. entry.pack)

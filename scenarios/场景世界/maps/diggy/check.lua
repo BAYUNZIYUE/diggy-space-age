@@ -153,6 +153,28 @@ local function check_stress_math()
     end
   end
 
+  local offsets = Stress.spread_offsets(4)
+  assert(#offsets > 0, "扩散偏移为空")
+  local offset_map = {}
+  for _, offset in ipairs(offsets) do
+    assert(offset.dx % 2 == 0 and offset.dy % 2 == 0, "扩散偏移不是 2×2 单元中心")
+    assert(math.abs(offset.dx) <= 4 and math.abs(offset.dy) <= 4, "扩散偏移越出基础半径")
+    local key = string.format("%d,%d", offset.du, offset.dv)
+    assert(not offset_map[key], "扩散单元偏移重复")
+    offset_map[key] = offset.weight
+  end
+  for _, offset in ipairs(offsets) do
+    for _, transformed in ipairs({ { -offset.du, offset.dv }, { offset.du, -offset.dv }, { -offset.dv, offset.du }, { offset.dv, offset.du } }) do
+      local key = string.format("%d,%d", transformed[1], transformed[2])
+      assert(offset_map[key] == offset.weight,
+        "扩散单元权重不满足镜像/旋转对称：" .. offset.du .. "," .. offset.dv)
+    end
+  end
+  local w = 3
+  local spread_boundary = C.COLLAPSE_CENTI * C.MICRO - math.floor(w * C.SPREAD_FACTOR * 100 * C.MICRO / 140)
+  assert(Stress.spread_condition(w, spread_boundary), "扩散边界等号应满足判定")
+  assert(not Stress.spread_condition(w, spread_boundary - 1), "扩散边界下一较冷刻度应不满足判定")
+
   local quality_cases = { [0] = 5, [1] = 6, [2] = 7, [3] = 8, [5] = 10 }
   for level, expected in pairs(quality_cases) do
     assert(Stress.quality_radius(level) == expected, "石墙品质范围错误 level=" .. level)
@@ -509,9 +531,8 @@ local function check_script_destroy_and_restore()
   assert(Frontier.make_wall(surface, 218, 200), "script_raised_destroy 测试墙创建失败")
   local record = ss.covers[State.tile_key(218, 200)][1]
   local entity = record.entity
-  local event_name = defines.events.script_raised_destroy
-  script.get_event_handler(event_name) { name = event_name, tick = game.tick, entity = entity }
-  entity.destroy()
+  -- 原版 API 的 raise_destroy 自然触发 script_raised_destroy。
+  entity.destroy { raise_destroy = true }
   Frontier.flush()
   assert(State.is_opened(ss, 218, 200), "script_raised_destroy 未接入首开事务")
 
@@ -519,12 +540,13 @@ local function check_script_destroy_and_restore()
   local key = State.tile_key(222, 200)
   record = ss.covers[key][1]
   entity = record.entity
+  entity.health = math.max(1, math.floor(entity.max_health * 0.4))
   local health = entity.health
   entity.destroy()
   record.entity, record.unit, record.restoring = nil, nil, true
   local job = {
     run_id = state.run_id, surface_name = "nauvis", x = 222, y = 200,
-    name = record.name, cover_id = record.id,
+    name = record.name, cover_id = record.id, health = health,
   }
   state.jobs.restores[#state.jobs.restores + 1] = job
   Frontier.process_restores()
@@ -693,6 +715,7 @@ local function check_stress_actual(player)
   if enemy.commandable then
     pcall(function() enemy.commandable.set_command { type = defines.command.stop } end)
   end
+  local enemy_pos = { x = enemy.position.x, y = enemy.position.y }
   Stress.recompute(surface, bx, by)
   local job_b = assert(Stress.get_collapse_job(state, "nauvis", bx, by), "热区 B 未建立倒计时")
 
@@ -708,6 +731,7 @@ local function check_stress_actual(player)
     rescue_walls = rescue_walls, resource = resource, chest = chest,
     support_wall = support_wall, reactor = reactor, enemy = enemy,
     enemy_x = bx - 3, enemy_y = by,
+    enemy_pos = enemy_pos,
     deadline = game.tick + Rules.STRESS.DELAY_TICKS,
     before = before,
   }
@@ -737,6 +761,8 @@ local function check_stress_results(probe)
   assert(probe.reactor.valid and probe.reactor.temperature <= 900, "热反应堆未被核安全降温")
   assert(State.cover_count(ss, probe.tx + 1, probe.ty + 1) == 0, "反应堆格被回填")
   assert(probe.enemy.valid and State.cover_count(ss, probe.enemy_x, probe.enemy_y) == 0, "大型 SA 敌人被埋杀")
+  assert(probe.enemy.position.x == probe.enemy_pos.x and probe.enemy.position.y == probe.enemy_pos.y,
+    "测试大型 SA 敌人发生移动，用例不确定")
   assert(not probe.chest.valid, "普通建筑未被塌方摧毁")
 
   local opens, resources = ss.stats.first_opens, ss.stats.resources_created
@@ -796,19 +822,44 @@ local function check_caverns_and_threats(player)
     { chest_point.x + 0.5, chest_point.y + 0.5 }), "宝箱实体缺失或分档错误")
   assert(not chest.get_inventory(defines.inventory.chest).is_empty(), "宝箱内容为空")
 
-  -- 蛇形洞：定位命中并实际开凿，重叠格第二次不重复结算。
+  -- 房间类型分布：多个 seed、深度满足全部房型，比例应接近 50/30/15/8 且四类都出现。
+  local saved_seed = state.seed
+  local kind_counts = { empty = 0, nest = 0, treasury = 0, oasis = 0 }
+  for _, seed in ipairs({ 1199579152, 1, 7, 42, 12345 }) do
+    state.seed = seed
+    for x = 60, 80 do
+      for y = -10, 10 do
+        local kind = Caverns.room_kind(state, "nauvis", x, y, depth(x, y))
+        kind_counts[kind] = (kind_counts[kind] or 0) + 1
+      end
+    end
+  end
+  state.seed = saved_seed
+  local total_kinds = 0
+  for _, count in pairs(kind_counts) do total_kinds = total_kinds + count end
+  for _, kind in ipairs({ "empty", "nest", "treasury", "oasis" }) do
+    assert(kind_counts[kind] > 0, "房间类型自然分布缺失：" .. kind)
+  end
+  assert(math.abs(kind_counts.empty / total_kinds - 0.50) < 0.07
+    and math.abs(kind_counts.nest / total_kinds - 0.30) < 0.07
+    and math.abs(kind_counts.treasury / total_kinds - 0.15) < 0.06
+    and math.abs(kind_counts.oasis / total_kinds - 0.08) < 0.05,
+    string.format("房间类型分布偏离 50/30/15/8：%d/%d/%d/%d", kind_counts.empty,
+      kind_counts.nest, kind_counts.treasury, kind_counts.oasis))
+
+  -- 蛇形洞：直接计划验证重叠格第二次不重复结算。
   local serpent_plan
   for x = 32, 180 do
     for y = -40, 40 do
       local plan = Caverns.serpent_plan(state, "nauvis", x, y)
-      if plan and #plan.tiles > 0 then
+      if plan and #plan.tiles > 0 and not plan.room then
         serpent_plan = plan
         break
       end
     end
     if serpent_plan then break end
   end
-  assert(serpent_plan, "找不到蛇形洞概率命中坐标")
+  assert(serpent_plan, "找不到无房间蛇形洞概率命中坐标")
   local serpent_again = assert(Caverns.serpent_plan(state, "nauvis", serpent_plan.x, serpent_plan.y))
   assert(serpent_again.length == serpent_plan.length and #serpent_again.tiles == #serpent_plan.tiles,
     "蛇形洞计划不确定")
@@ -819,6 +870,94 @@ local function check_caverns_and_threats(player)
   assert(State.is_opened(ss, serpent_plan.x, serpent_plan.y), "蛇形洞入口未登记 opened")
   local carved_again = Caverns.apply_serpent(state, surface, serpent_plan)
   assert(carved_again == 0 and ss.stats.serpent_caves == before_caves + 1, "蛇形洞重叠格重复结算")
+
+  -- 真实首开路径触发带房间蛇形洞：房间圆必须全部开凿，实体只能落在已开放地板。
+  local natural_x, natural_y, natural_plan
+  for x = 520, 700 do
+    for y = -130, -70 do
+      local plan = Caverns.serpent_plan(state, "nauvis", x, y)
+      if plan and plan.room then natural_x, natural_y, natural_plan = x, y, plan; break end
+    end
+    if natural_plan then break end
+  end
+  assert(natural_plan, "找不到带房间的自然蛇形洞命中坐标")
+  local rooms_before = #state.rooms
+  local caves_before = ss.stats.serpent_caves
+  assert(Frontier.make_wall(surface, natural_x, natural_y), "自然蛇形洞首开测试墙失败")
+  for _ = 1, State.cover_count(ss, natural_x, natural_y) do
+    Frontier.dig_tile(surface, natural_x, natural_y, "test")
+  end
+  Frontier.flush()
+  assert(ss.stats.serpent_caves == caves_before + 1 and #state.rooms == rooms_before + 1,
+    "经 Frontier 首开未触发蛇形洞→房间生成")
+  local natural_room = state.rooms[#state.rooms]
+  assert(natural_room.surface_name == "nauvis" and natural_room.kind == natural_plan.room.kind
+    and natural_room.stable == (natural_room.kind == "oasis"), "自然房间类型或稳定标记错误")
+  local opened_circle = 0
+  for dy = -natural_room.radius, natural_room.radius do
+    for dx = -natural_room.radius, natural_room.radius do
+      if dx * dx + dy * dy <= natural_room.radius * natural_room.radius then
+        local tx, ty = natural_room.x + dx, natural_room.y + dy
+        assert(State.is_opened(ss, tx, ty), "蛇形洞末端房间圆未开凿：" .. tx .. "," .. ty)
+        local tile = surface.get_tile(tx, ty)
+        assert(tile.valid and tile.name ~= "out-of-map", "房间圆内仍是虚空")
+        opened_circle = opened_circle + 1
+      end
+    end
+  end
+  assert(opened_circle > 0, "自然房间圆为空")
+  for _, entity in ipairs(surface.find_entities_filtered {
+    area = { { natural_room.x - natural_room.radius, natural_room.y - natural_room.radius },
+      { natural_room.x + natural_room.radius + 1, natural_room.y + natural_room.radius + 1 } },
+  }) do
+    local tx, ty = math.floor(entity.position.x), math.floor(entity.position.y)
+    local dx, dy = tx - natural_room.x, ty - natural_room.y
+    if dx * dx + dy * dy <= natural_room.radius * natural_room.radius then
+      assert(State.is_opened(ss, tx, ty), "房内实体位于未开凿格：" .. entity.name)
+      assert(surface.get_tile(tx, ty).name ~= "out-of-map", "房内实体位于虚空")
+    end
+  end
+
+  -- 五颗星敌种、虫巢/守卫原型有效性；真实生成一个虫巢房间验证沙虫/虫巢落在开放地板。
+  for _, surface_name in ipairs(Rules.PLANET_ORDER) do
+    for tier = 1, 3 do
+      for _, name in ipairs(Threats.enemy_pack(state, surface_name, 80, 80, tier)) do
+        assert(prototypes.entity[name], "挖掘刷怪原型不存在：" .. surface_name .. ":" .. name)
+      end
+    end
+    for _, at_depth in ipairs({ 50, 250 }) do
+      local spawner = Caverns.spawner_for(surface_name, 100, 80, at_depth)
+      if spawner then assert(prototypes.entity[spawner], "房间虫巢原型不存在：" .. spawner) end
+    end
+  end
+  local nauvis_seen = {}
+  for tier = 1, 3 do
+    for i = 1, 24 do
+      for _, name in ipairs(Threats.enemy_pack(state, "nauvis", 60 + i * 7, 80, tier)) do
+        nauvis_seen[name] = true
+      end
+    end
+  end
+  assert(nauvis_seen["small-worm-turret"] and nauvis_seen["medium-worm-turret"]
+    and nauvis_seen["big-worm-turret"], "Nauvis pack 未包含三档沙虫")
+  assert(Caverns.spawner_for("vulcanus", 80, 80, 100) == nil, "Vulcanus 房间不应生成普通虫巢")
+  for _, name in ipairs({ "small-worm-turret", "medium-worm-turret", "big-worm-turret",
+    "biter-spawner", "spitter-spawner", "gleba-spawner", "gleba-spawner-small" }) do
+    assert(prototypes.entity[name], "威胁/房间原型不存在：" .. name)
+  end
+  open_bare_zone(state, surface, 100, 500, 3)
+  local nest_room = Caverns.create_room(state, surface, 100, 500, 3, "nest", false)
+  assert(not nest_room.stable and #nest_room.guards > 0, "虫巢房缺少守卫或稳定标记错误")
+  local nest_spawner = assert(Caverns.spawner_for("nauvis", 100, 500, depth(100, 500)), "Nauvis 虫巢房缺少 spawner 定义")
+  assert(#surface.find_entities_filtered {
+    name = nest_spawner, position = { x = 100.5, y = 500.5 }, radius = 5,
+  } >= 1, "虫巢房未生成真实 spawner：" .. nest_spawner)
+  for _, guard in ipairs(nest_room.guards) do
+    assert(guard.valid and prototypes.entity[guard.name]
+      and guard.name:find("worm%-turret") ~= nil, "沙虫守卫原型无效")
+    local dx, dy = math.floor(guard.position.x) - 100, math.floor(guard.position.y) - 500
+    assert(dx * dx + dy * dy <= 9, "沙虫守卫落在房间圆外")
+  end
 
   -- 宝库房：沙虫守卫全灭后 15 秒按真实应力稀疏塌方。
   open_bare_zone(state, surface, 380, 300, 5)
@@ -850,30 +989,46 @@ local function check_caverns_and_threats(player)
     { 456.5, 301.5 }, { 459.5, 301.5 }, { 462.5, 301.5 },
     { 456.5, 304.5 }, { 459.5, 304.5 }, { 462.5, 304.5 },
   }
-  for i = 1, 6 do
+  local function create_machine(index)
     local machine = assert(surface.create_entity {
-      name = "assembling-machine-3", position = { x = positions[i][1], y = positions[i][2] }, force = player.force,
+      name = "assembling-machine-3", position = { x = positions[index][1], y = positions[index][2] }, force = player.force,
     }, "噪音测试机器创建失败")
     machines[#machines + 1] = machine
   end
-  assert(Frontier.make_wall(surface, 467, 300, true), "噪音测试裸露岩面创建失败")
-  state.noise.by_surface.nauvis = nil
   local enemy_area = { { 440, 280 }, { 480, 320 } }
+  create_machine(1)
+  state.noise.by_surface.nauvis = nil
   local before_noise_waves = ss.stats.noise_waves
-  Threats.scan_surface(surface, state)
+  -- 1 台机器 noise=5 低于阈值 24；300 tick 自动调度触发扫描但不应出兵。
+  state.noise.last_scan = game.tick - Rules.THREATS.NOISE_INTERVAL
+  Threats.process()
   local ns = assert(state.noise.by_surface.nauvis)
-  assert(ns.waves == 1 and ss.stats.noise_waves == before_noise_waves + 1, "噪音超阈值未触发首波")
+  assert(ns.waves == 0 and #surface.find_entities_filtered { area = enemy_area, force = "enemy" } == 0,
+    "噪音低于阈值仍触发波次")
+  for i = 2, 6 do create_machine(i) end -- 6 台合计 30：超阈值但尚无裸露岩面
+  state.noise.last_scan = game.tick - Rules.THREATS.NOISE_INTERVAL
+  Threats.process()
+  assert(ns.waves == 0 and #surface.find_entities_filtered { area = enemy_area, force = "enemy" } == 0,
+    "无裸露岩面仍生成噪音波次")
+  assert(Frontier.make_wall(surface, 467, 300, true), "噪音测试裸露岩面创建失败")
+  -- 表面冷却边界：差 1 tick 不触发，恰好 90 秒允许。
+  ns.last_attack = game.tick - Rules.THREATS.NOISE_MIN_INTERVAL + 1
+  state.noise.last_scan = game.tick - Rules.THREATS.NOISE_INTERVAL
+  Threats.process()
+  assert(ns.waves == 0, "90 秒冷却差 1 tick 仍出兵")
+  ns.last_attack = game.tick - Rules.THREATS.NOISE_MIN_INTERVAL
+  state.noise.last_scan = game.tick - Rules.THREATS.NOISE_INTERVAL
+  Threats.process()
+  assert(ns.waves == 1 and ss.stats.noise_waves == before_noise_waves + 1 and ns.last_attack == game.tick,
+    "300 tick 自动调度或冷却边界未触发首波")
   local first_enemies = #surface.find_entities_filtered { area = enemy_area, force = "enemy" }
   assert(first_enemies > 0, "噪音波次未生成敌人")
-  for i = 7, 12 do
-    machines[#machines + 1] = assert(surface.create_entity {
-      name = "assembling-machine-3", position = { x = positions[i][1], y = positions[i][2] }, force = player.force,
-    }, "第二波噪音机器创建失败")
-  end
+  for i = 7, 12 do create_machine(i) end
   Threats.scan_surface(surface, state)
   assert(ns.waves == 1, "90 秒冷却内重复出兵")
   ns.last_attack = game.tick - Rules.THREATS.NOISE_MIN_INTERVAL
-  Threats.scan_surface(surface, state)
+  state.noise.last_scan = game.tick - Rules.THREATS.NOISE_INTERVAL
+  Threats.process()
   local second_enemies = #surface.find_entities_filtered { area = enemy_area, force = "enemy" }
   assert(ns.waves == 2 and second_enemies > first_enemies, "大基地噪音未增强波次")
 
@@ -1353,6 +1508,8 @@ local function check_victory_probe()
 end
 
 local function run_diggy_checks(player)
+  assert(not assert(State.active(false)).prune_pending,
+    "重建后市场清障失效覆盖清理未在首个 idle tick 执行")
   check_caves_and_markets()
   check_idempotent_load_and_resources()
   check_stress_math()
@@ -1400,8 +1557,10 @@ local function check_new_run()
   assert(#LB.get_records("diggy", "victory") >= 1, "同图重开误删历史通关榜单")
   assert(state.surfaces.nauvis.stats.first_opens == 0 and not State.is_opened(state.surfaces.nauvis, probed_x, probed_y),
     "同图重开残留 opened/统计")
+  assert(state.prune_pending, "同图重开未标记首个 idle tick 清理")
   check_caves_and_markets()
-  Frontier.prune_invalid_covers(state) -- 正常运行时由下一 tick 分帧入口清理市场清障留下的失效记录。
+  Frontier.prune_invalid_covers(state) -- 正常运行时由首个 idle tick 执行一次清理。
+  state.prune_pending = false
   State.assert_valid(state)
   logf("框架 Reset 同图重开：run_id +1、opened/任务/市场/出生洞重建通过")
 end
@@ -1433,7 +1592,9 @@ Event.on_nth_tick(1, function()
         stage = 1
       end
     elseif stage == 1 then
-      if Reset.get_state() == "idle" and storage.run.id > run_before then
+      local diggy = storage.run and storage.run.diggy
+      if Reset.get_state() == "idle" and storage.run.id > run_before
+        and not (diggy and diggy.prune_pending) then
         assert(move_in_seen, "首次重建 move_in 期间未观测到 spawn.allowed 回调")
         run_diggy_checks(game.players[1])
         stage_tick = game.tick
@@ -1464,6 +1625,9 @@ Event.on_nth_tick(1, function()
     elseif stage == "stress_wait" then
       assert(drill_probe and drill_probe.drill.valid, "等待塌方期间无限矿采矿机消失")
       drill_probe.drill.energy = 1000000000
+      if stress_probe and stress_probe.enemy and stress_probe.enemy.valid then
+        assert(stress_probe.enemy.teleport(stress_probe.enemy_pos), "无法把测试大型 SA 敌人固定在原格")
+      end
       check_victory_probe()
       if stress_probe.reactor.valid and Stress.get_collapse_job(
           assert(State.active(false)), "nauvis", stress_probe.tx, stress_probe.ty) then
