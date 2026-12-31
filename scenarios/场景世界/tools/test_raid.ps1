@@ -1,7 +1,7 @@
 # 仅在隔离副本中追加临时地图。与其他使用相同 config.ini 的测试串行执行。
 param(
-  [string]$QaRoot='<QA目录>',
-  [string]$Factorio='<Factorio.exe>'
+  [string]$QaRoot='D:\Codex\Tests\场景世界\factorio-qa',
+  [string]$Factorio='D:\Steam\steamapps\common\Factorio\bin\x64\Factorio.exe'
 )
 $ErrorActionPreference='Stop'
 $n='raidQA'+[guid]::NewGuid().ToString('N')

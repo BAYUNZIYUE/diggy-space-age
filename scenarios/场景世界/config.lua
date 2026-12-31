@@ -9,7 +9,7 @@ local Maps = require("maps.init")
 
 local Config = {}
 
-Config.version = "1.9.5"
+Config.version = "1.9.7"
 
 -- 顶栏基础按钮。地图专属按钮放在 maps/<地图>.lua 的 ui.top_buttons。
 Config.top_buttons = {

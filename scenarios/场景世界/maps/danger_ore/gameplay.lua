@@ -84,7 +84,7 @@ local function allowed_on_built(event)
     return
   end
   local entity = event.entity
-  if not (entity and entity.valid) then
+  if not (entity and entity.valid) or entity.surface.name ~= Rules.SURFACE then
     return
   end
   local e = get_entity_info(entity)

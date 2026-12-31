@@ -1,7 +1,7 @@
 local Public = {}
 local SA = script.active_mods['space-age']
 local Raffle = require 'utils.math.raffle'
--- 从新地方向顺时针依次分配三个外星区。只在重置时抽取，报价仍用原 biome_offset。
+-- 从新地方向顺时针依次分配三个外星区。仅在重置时抽取，开井、地形和报价使用同一分区。
 local compass = {'北','东','南','西'}
 local axes = {{0,-1},{1,0},{0,1},{-1,0}}
 
@@ -16,12 +16,15 @@ function Public.reset_regions(state)
     state.region_axis = axes[first]
     state.directions = {}
     for i,id in ipairs(ids) do state.directions[id]=compass[(first+i-2)%4+1] end
+    state.silos = {}
+    state.silo_attempts = {}
+    state.inner_nauvis = {}
     state.locked_edges = {[6]={},[7]={},[8]={}}
 end
 
 -- 以出生地块中心为原点，投影到新地轴和顺时针垂线。边界为 ±72°、±144°。
-function Public.region(state, pos)
-    if not SA or pos.x^2+pos.y^2 <= 210^2 then return 5 end
+local function sector(state, pos)
+    if not SA then return 5 end
     local a = state.region_axis
     local forward = pos.x*a[1]+pos.y*a[2]
     local right = pos.y*a[1]-pos.x*a[2]
@@ -31,8 +34,19 @@ function Public.region(state, pos)
     return state.regions[right>0 and 2 or 4]
 end
 
+-- 开井前在探索带开过的新地不回染，跨界矿脉也沿用原地形。
+function Public.region(state,pos)
+    local d2=pos.x^2+pos.y^2
+    if d2<150^2 then return 5 end
+    local id=sector(state,pos)
+    if d2<=192^2 and (not state.silos[id] or state.inner_nauvis[pos.x..'_'..pos.y]) then return 5 end
+    return id
+end
+
 function Public.accessible(state,pos)
-    return Public.region(state,pos) <= 5+state.unlocked_biomes
+    if pos.x^2+pos.y^2<=192^2 then return true end
+    local id=sector(state,pos)
+    return id==5 or state.silos[id]~=nil
 end
 
 -- Tiles that must never appear on the Expanse mother planet.
@@ -100,7 +114,7 @@ end
 
 local function create_silo(expanse, surface, left_top, chance)
     local position = surface.find_non_colliding_position_in_box('rocket-silo', cell_area(left_top, expanse.square_size), 1, false)
-    -- 先找空位再抽签。第十档已在外圈抽过一次，不再消耗随机数。
+    -- 四号井沿用原有空位与概率判定。
     if not position or (chance and math.random(1, chance) ~= 1) then return end
     local silo = surface.create_entity{name = 'rocket-silo', position = position, force = game.forces.player, quality = 'legendary'}
     if silo then
@@ -114,27 +128,64 @@ local function tier4_object(expanse, surface, left_top, repeats)
     return create_silo(expanse, surface, left_top, math.max(1, 20 - repeats))
 end
 
-local function tier5_object(expanse, surface, left_top, repeats)
-    local silo = create_silo(expanse, surface, left_top, math.max(1, 4 - repeats))
-    if not silo then return false end
-    -- 第五档依序产生 5 至 9 号井，沿用原有星球次序。9 号井没有地形奖励。
-    local number = 10 - expanse.tiered_specials[5].unlocks
-    local planet = ({[6]='祝融', [7]='雷神', [8]='句芒'})[number]
-    if planet then
-        local icon = ({[6]='metallurgic-science-pack', [7]='electromagnetic-science-pack',
-            [8]='agricultural-science-pack'})[number]
-        local label = number .. '号井 · ' .. planet
-        silo.force.add_chart_tag(surface, {position=silo.position, icon={type='item', name=icon}, text=label})
-        rendering.draw_sprite{sprite='item/' .. icon, surface=surface, target={entity=silo, offset={0,-3}},
-            x_scale=1.6, y_scale=1.6}
-        rendering.draw_text{text=label, surface=surface, target={entity=silo, offset={0,-2}},
-            color={1,0.94,0.65}, alignment='center', font='default-large-bold'}
-        expanse.unlocked_biomes = number - 5
-        game.print('[以物换地] 发现 ' .. number .. ' 号发射井，已解锁' .. planet .. '大陆，位于出生点以' .. expanse.directions[number] .. '。新地向' .. expanse.directions[5] .. '延伸。')
-        log('[unlock] ' .. number .. ' ' .. planet)
+local titles = {[5]='新地',[6]='祝融',[7]='雷神',[8]='句芒',[9]='玄冥',[10]='终局'}
+local icons = {[5]='space',[6]='metallurgic',[7]='electromagnetic',[8]='agricultural',[9]='cryogenic',[10]='promethium'}
+
+local function choose_silo(state,pos,distance)
+    if not SA or distance<150 then return end
+    local found=state.silos
+    local id
+    if distance<=192 then
+        id=sector(state,pos)
+    elseif distance>=300 and distance<=350 and found[5] and found[6] and found[7] and found[8] then
+        id=9
+    elseif distance>=400 and found[9] then
+        id=10
     end
-    expanse.tiered_specials[5].tiles = 0
-    return true
+    if not id or found[id] then return end
+    local n=(state.silo_attempts[id] or 0)+1
+    state.silo_attempts[id]=n
+    -- 下一步可能跨出井带时提前保底，避免斜向开地越界后封路。
+    local last=(id<=8 and distance>176) or (id==9 and distance>334)
+    if last or n>=3 or math.random(n==1 and 4 or 2)==1 then return id end
+end
+
+-- 只在刚克隆的地块内部整理井位，避开四边蓝箱和已开发地块。
+function Public.discover(state,surface,pos,distance)
+    local id=choose_silo(state,pos,distance)
+    if not id then
+        if distance>=150 and distance<=192 and not state.silos[sector(state,pos)] then
+            state.inner_nauvis[pos.x..'_'..pos.y]=true
+        end
+        return
+    end
+    local x,y=pos.x+7,pos.y+7
+    for _,e in pairs(surface.find_entities_filtered{area={{x-4,y-4},{x+5,y+5}}}) do
+        if e.valid and (e.force.name=='neutral' or e.force.name=='enemy') then e.destroy() end
+    end
+    local pad={}
+    for i=x-4,x+4 do
+        for j=y-4,y+4 do
+            if surface.get_tile(i,j).collides_with('water_tile') then
+                pad[#pad+1]={name='grass-1',position={i,j}}
+            end
+        end
+    end
+    if #pad>0 then surface.set_tiles(pad,true,false) end
+    local silo=surface.create_entity{name='rocket-silo',position={x+0.5,y+0.5},force='player',quality='legendary'}
+    if not silo then return end
+    silo.minable_flag=false
+    silo.destructible=false
+    state.silos[id]={x=pos.x,y=pos.y}
+    local icon=icons[id]..'-science-pack'
+    local label=id..'号井 · '..titles[id]
+    silo.force.add_chart_tag(surface,{position=silo.position,icon={type='item',name=icon},text=label})
+    rendering.draw_sprite{sprite='item/'..icon,surface=surface,target={entity=silo,offset={0,-3}},x_scale=1.6,y_scale=1.6}
+    rendering.draw_text{text=label,surface=surface,target={entity=silo,offset={0,-2}},color={1,0.94,0.65},alignment='center',font='default-large-bold'}
+    local detail=id<=8 and ('位于出生点以'..state.directions[id]) or (id==9 and '开放玄冥混合需求' or '开放终局需求')
+    game.print('[以物换地] 发现 '..label..'，'..detail..'。[gps='..x..','..y..',nauvis]')
+    log('[unlock] '..label..' '..pos.x..','..pos.y)
+    return id
 end
 
 local function place_objects(expanse, surface, left_top, name, count)
@@ -179,16 +230,7 @@ local function tier8_object(expanse, surface, left_top, repeats)
     return true
 end
 
-local function tier10_object(expanse, surface, left_top)
-    if not create_silo(expanse, surface, left_top) then return false end
-    expanse.tiered_specials[10].specials = 0
-    return true
-end
-
-local special_objects = {
-    [4] = tier4_object, [5] = tier5_object, [7] = tier7_object,
-    [8] = tier8_object, [10] = tier10_object
-}
+local special_objects = {[4]=tier4_object,[7]=tier7_object,[8]=tier8_object}
 
 -- 首块句芒地形直接提供两种可种植土壤。
 function Public.ensure_biome_resources(expanse, surface, left_top, biome)
@@ -205,26 +247,14 @@ function Public.ensure_biome_resources(expanse, surface, left_top, biome)
     end
 end
 
-function Public.place_special_tiered_object(expanse, tier, surface, left_top, custom_tier)
-    -- 第十档的特殊井只改变建筑，不覆盖所属大陆。新地外圈不再重复生成第五档井。
-    if tier == 10 then
-        if expanse.tiered_specials[10].specials > 0 and math.random(1,20)==1 then
-            custom_tier = 10
-        elseif custom_tier == 5 then
-            return
-        end
-    end
-    -- 首次出现的句芒地形保留给双土壤，不在田地上叠加沼泽。
-    if custom_tier == 6 or custom_tier == 9 or custom_tier == 3 then return end
-    if custom_tier == 8 and not expanse.gleba_soils then return end
-    if tier < 10 and custom_tier >= 6 then tier = custom_tier end
-    -- 第十档可能生成所属大陆的物件，但消耗的仍是第十档次数。
-    local state = expanse.tiered_specials[tier]
-    local place = special_objects[tier == 10 and custom_tier or tier]
-    if state.unlocks > 0 and place and place(expanse, surface, left_top, state.tiles) then
-        state.unlocks = state.unlocks - 1
+function Public.place_special_tiered_object(expanse,tier,surface,left_top)
+    local place=special_objects[tier]
+    if not place or (tier==8 and not expanse.gleba_soils) then return end
+    local state=expanse.tiered_specials[tier]
+    if state.unlocks>0 and place(expanse,surface,left_top,state.tiles) then
+        state.unlocks=state.unlocks-1
     else
-        state.tiles = state.tiles + 1
+        state.tiles=state.tiles+1
     end
 end
 

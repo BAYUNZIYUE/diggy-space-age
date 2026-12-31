@@ -281,8 +281,6 @@ local function reset()
     expanse.rock_due = nil
     expanse.robot_until_tick = nil
     expanse.robot_mined_tick = nil
-    expanse.biome_offset = math.random(1, 4)
-    expanse.unlocked_biomes = 0
     Terrain.reset_regions(expanse)
     expanse.gleba_soils = false
     expanse.tiered_specials = {
@@ -290,13 +288,8 @@ local function reset()
         [2] = {unlocks = 0, tiles = 0},
         [3] = {unlocks = 0, tiles = 0},
         [4] = {unlocks = 1, tiles = 0}, --silo only
-        [5] = {unlocks = SA and 5 or 1, tiles = 0}, --silos
-        [6] = {unlocks = 80, tiles = 0}, --vulcanus
         [7] = {unlocks = 80, tiles = 0}, --fulgora
         [8] = {unlocks = 80, tiles = 0}, --gleba
-        [9] = {unlocks = 80, tiles = 0}, --aquilo
-        [10] = {unlocks = 50000, tiles = 0, specials = 1}, --all
-
     }
 
     local map_gen_settings = {

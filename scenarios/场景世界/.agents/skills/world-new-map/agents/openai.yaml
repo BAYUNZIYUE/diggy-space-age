@@ -1,0 +1,4 @@
+interface:
+  display_name: "场景世界 · 创建新图"
+  short_description: "按现有框架接入新图，隔离玩法与边界，更新地图介绍和专属面板并验证切图"
+  default_prompt: "请用 $world-new-map 在场景世界创建一张新图，继承框架功能，把玩法和界面差异留在本图内。"

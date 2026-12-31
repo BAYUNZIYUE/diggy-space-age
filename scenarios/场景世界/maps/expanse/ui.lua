@@ -30,7 +30,7 @@ function UI.draw_map(body, width, text_width, block)
   local dirs = Expanse.get_directions()
   local compass = dirs and ("新地向"..dirs[5].."，祝融向"..dirs[6].."，雷神向"..dirs[7].."，句芒向"..dirs[8].."。\n") or ""
   block(body, width, text_width, "item/rocket-silo", "探索三星",
-    compass .. "距中心超过 210 格，6、7、8 号井依次开放三星地形。\n三星各限 64×64，挖掘科技需前往当地解锁。",
+    compass .. "150～192 格分方向找井，6、7、8 号井分别开启对应大陆。\n224 格起按大陆交货，9、10 号井开放混合及终局需求。\n三星各限 80×80，挖掘科技需前往当地解锁。",
     T.color.header_online, false, "sf_map_planets")
   block(body, width, text_width, "item/coin", "土地与收益",
     "每块地增加 3 金/分钟，最多计入 300 块。\n多人按有效在线人数分配。水下矿可填海开采，出生市场常驻木材。\n换货花费 1 分钟个人收益，仅出生市场可花 30 分钟收益买地。\n无限科技每升一级自动赠地一块，同样可能触发入侵。\n击杀沙虫、虫巢、重踏可得金币，炮塔奖励由活跃玩家均分。",

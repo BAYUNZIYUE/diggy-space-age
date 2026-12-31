@@ -682,11 +682,22 @@ end
 local function check_online(player)
   Stats.ensure_player(player.name)
   local absent = '__offline_check__'
-  Stats.ensure_player(absent)
+  local left = Stats.ensure_player(absent)
+  left.online_ticks, left.active_ticks, left.built = 216000, 108000, 123
   for _, row in ipairs(Stats.all_snapshots(true)) do
-    check(row.name ~= absent, "离线记录出现在在线列表")
+    check(row.name ~= absent, "只查在线时不应包含离线玩家")
   end
+  local top = Stats.top_players()
+  Panels.refresh(player)
+  local body = node(player, "sf_table_body")
+  check(#body.children == 1 and body.row_1.sf_table_cells.c1.caption:find(player.name,1,true),
+    "在线面板只应显示当前连接的玩家")
+  check(top[1].name == absent and top[1].offline, "离线玩家没有进入里程碑前六")
+  Stats.on_player_joined(absent)
+  check(Stats.ensure_player(absent)==left and left.active_ticks==108000 and left.built==123,
+    "重连丢失本局贡献")
   storage.stats.by_name[absent] = nil
+  Stats.tick(true)
   Panels.refresh(player)
   local header = node(player, "sf_table_header")
   local expected = { "玩家ID", "在线", "建筑", "行走", "挖掘", "击杀", "死亡", "金币" }
@@ -784,15 +795,36 @@ local function check_leaderboard(player)
   local run = storage.run
   local tick = run.start_tick + Config.leaderboard.min_ticks[category]
   local stats, milestones = storage.stats, storage.milestones
+  check(not node(player, "sf_lb_live"), "排行榜不应显示实时贡献预览")
   storage.stats, storage.milestones = { by_name = {} }, {}
   for i = 1, 7 do
     storage.stats.by_name["Player" .. i] = { built = 8 - i, online_ticks = 108000, active_ticks = 108000 }
   end
+  local entries = storage.stats.by_name
   check(Milestones.achieve(category, tick) and #body.children == 2, "新纪录未立即显示")
-  storage.stats, storage.milestones = stats, milestones
   local record = LB.get_records(run.preset_id, category)[1]
   check(#record.players == 6 and header.caption == "得分前 6 的玩家", "里程碑未截取前六名")
   local cell = body.row_1.sf_table_cells.c3
+  check(not cell.caption:find("本局",1,true) and not node(player, "sf_lb_live"), "里程碑只显示达成时的名单")
+  check(record.players[1].offline and cell.tooltip:find("达成时已离线：Player1",1,true), "达成前离线的玩家未计入")
+  local old = body.row_2.sf_table_cells
+  local original = LB.get_records(run.preset_id,category)[2]
+  check(old.c2.caption=="16:25:00" and old.c3.tooltip:find("第 5～6 名及统计取自较早备份",1,true)
+    and old.c3.tooltip:find("分数 52930 /",1,true) and not old.c3.caption:find("原档",1,true)
+    and #original.players==6 and original.players[5].name=="hijackerfr" and original.players[5].score==26126
+    and original.players[6].name=="aoifijspfjasfsffa" and original.players[6].score==5700,
+    "第二行原始前四名或备份补录错误")
+  local first_four = serpent.line(original.players[4])
+  original.players[5], original.players[6] = nil, nil
+  original.players[1] = {name="其他玩家"}
+  LB.seed()
+  check(#original.players==4, "不匹配的旧名单被补录")
+  original.players[1].name = "RUI51"
+  LB.seed()
+  LB.seed()
+  check(#original.players==6 and original.players[1].score==100713 and original.players[5].score==26126
+    and original.players[6].name=="aoifijspfjasfsffa" and serpent.line(original.players[4])==first_four
+    and #body.children==2, "已导入旧记录补录不正确或重复")
   check(cell.tooltip:find("贡献 ",1,true) and cell.tooltip:find("活跃 00:30:00",1,true)
     and cell.tooltip:find("挂机 00:00:00",1,true), "新榜单缺少占比和时长")
   local colors = {}
@@ -805,6 +837,16 @@ local function check_leaderboard(player)
   end
   check(not cell.caption:find("Player7") and not cell.style.single_line and cell.style.font == T.font.bold,
     "榜单人数、换行或加粗错误")
+
+  local first = serpent.line(record)
+  entries.Player7.built = 200
+  local edge = "reach_edge"
+  check(Milestones.achieve(edge, run.start_tick + Config.leaderboard.min_ticks[edge]), "第二里程碑未结算")
+  local second = LB.get_records(run.preset_id, edge)[1]
+  check(second.players[1].name=="Player7" and second.players[2].name=="Player1"
+    and second.players[2].built==7 and serpent.line(record)==first, "后续里程碑丢失累计贡献或改写首榜")
+  check(LB.delete_record(run.preset_id, edge, 1), "测试成绩未清理")
+  storage.stats, storage.milestones = stats, milestones
 
   -- 模拟升级前已打开的旧榜，含未排序快照和同分玩家。
   record.players = { {name="D",score=1}, {name="B",score=2}, {name="C",score=1}, {name="A",score=3} }
@@ -979,7 +1021,12 @@ local function check_panels(player)
         local row=node(player,"sf_table_body").row_1.sf_table_cells
         check(#records==1 and records[1].ticks==item.ticks and row.c2.caption==Util.format_ticks(item.ticks),"原档用时错误")
         local offset=1
-        for _,id in ipairs(item.ids) do
+        for i,source in ipairs(item.players or item.ids) do
+          local id = item.players and source.name or source
+          if item.players then
+            check(records[1].achieved_tick==item.achieved_tick and source~=records[1].players[i]
+              and row.c3.tooltip:find("分数 "..source.score.." /",1,true), "以物换地原始成绩明细错误")
+          end
           local _,last=row.c3.caption:find(id,offset,true)
           check(last,"原档玩家顺序错误")
           offset=last+1
@@ -993,6 +1040,7 @@ local function check_panels(player)
         Panels.close(player)
         Panels.open(player,"leaderboard")
         check(node(player,"sf_lb_preset").selected_index==2,"切换地图后榜单默认项错误")
+        check(not node(player,"sf_lb_live"),"浏览其他地图时不应显示本局预览")
         for _,cat in ipairs(Config.categories) do
           Panels.on_click(player,{element=node(player,"sf_lb_tab_"..cat.id)})
           local body=node(player,"sf_table_body")
@@ -1318,7 +1366,7 @@ local function check_expanse_map(player)
     and not delivery.children[2].caption:find("3\n", 1, true), "交货开地文案断行错误")
   local planets = node(player, "sf_map_planets")
   check(planets and planets.children[2].caption:find("6、7、8 号井", 1, true)
-    and planets.children[2].caption:find("64×64，", 1, true), "探索三星文案断行错误")
+    and planets.children[2].caption:find("80×80，", 1, true), "探索三星文案断行错误")
   local land = node(player, "sf_map_land")
   check(land and land.children[2].caption:find("3 金/分钟，", 1, true)
     and land.children[2].caption:find("300 块。", 1, true)

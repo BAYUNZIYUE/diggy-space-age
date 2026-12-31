@@ -37,11 +37,18 @@ local function contribution(record)
     end)
   end
 
-  local names, details = {}, {}
+  local names, details, offline = {}, {}, {}
+  if record.recorded_limit and #snapshots > record.recorded_limit then
+    details[1] = string.format("前 %d 名为达成记录，第 %d～%d 名及统计取自较早备份。",
+      record.recorded_limit, record.recorded_limit+1, #snapshots)
+  elseif record.recorded_limit then
+    details[1] = "旧版仅保存前 " .. record.recorded_limit .. " 名，包含已离线玩家。"
+  end
   for index = 1, math.min(#snapshots, Config.leaderboard.top_players) do
     local snapshot = snapshots[index]
     local name = string.format("[color=%s]%s[/color]", T.color.leaderboard_ids[index], snapshot.name)
     names[#names + 1] = name
+    if snapshot.offline then offline[#offline+1] = snapshot.name end
     if snapshot.shares then
       details[#details + 1] = string.format(
         "%d. %s  %s\n建造 %d  挖掘 %d  击杀 %d  行走 %dm",
@@ -55,6 +62,7 @@ local function contribution(record)
         Util.format_dhm(snapshot.online_ticks or 0))
     end
   end
+  if #offline > 0 then table.insert(details, 1, "达成时已离线：" .. table.concat(offline, " / ")) end
   return {
     text = #names > 0 and table.concat(names, " / ") or "—",
     font = T.font.bold,
@@ -81,6 +89,7 @@ end
 
 function Screen.refresh(player, panel, props)
   local controls = panel.controls
+  if controls.sf_lb_live then controls.sf_lb_live.destroy() end
   local menu = controls.sf_lb_map_frame.sf_lb_map.sf_lb_preset
   if menu.selected_index ~= props.preset_index then menu.selected_index = props.preset_index end
   for _, category in ipairs(props.categories) do

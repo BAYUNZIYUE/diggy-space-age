@@ -1,6 +1,6 @@
 -- 以物换地 专用。只在重建新局时布置样本，登录、切换视角和读档均不补刷。
 local Planets = {
-    size = 64,
+    size = 80,
     order = {'vulcanus', 'fulgora', 'gleba'},
     limited = {vulcanus=true, fulgora=true, gleba=true},
 }
@@ -75,7 +75,7 @@ local function patch(surface, name, x, y, total)
 end
 
 function Planets.prepare(surface)
-    surface.request_to_generate_chunks({0, 0}, 1)
+    surface.request_to_generate_chunks({0, 0}, 2)
     surface.force_generate_chunk_requests()
     local planet = surface.name
     -- 北侧留出步行通道和科技样本区，避开南侧市场的清障范围。
@@ -88,7 +88,7 @@ function Planets.prepare(surface)
     end
     local tiles = {}
     if planet == 'fulgora' then
-        for _, t in ipairs(surface.find_tiles_filtered{area={{-32,-32},{32,32}},name={'oil-ocean-shallow','oil-ocean-deep','oil-ocean-shallow-2','oil-ocean-deep-2'}}) do
+        for _, t in ipairs(surface.find_tiles_filtered{area={{-40,-40},{40,40}},name={'oil-ocean-shallow','oil-ocean-deep','oil-ocean-shallow-2','oil-ocean-deep-2'}}) do
             tiles[#tiles+1] = {name=ground.fulgora,position=t.position}
         end
         surface.set_tiles(tiles, false, false)
@@ -116,8 +116,7 @@ function Planets.prepare(surface)
         end
     end
     surface.set_tiles(tiles, true, false)
-    if planet == 'vulcanus' then
-        patch(surface, 'calcite', -7, -15, 100000000)
+    if planet == 'vulcanus' or planet == 'gleba' then
         -- 市场南侧留出通路和采矿设备空间，避免原生岩浆、悬崖或矿点占位。
         local south = {{-5,8},{6,22}}
         for _, e in ipairs(surface.find_entities_filtered{area=south}) do
@@ -126,11 +125,14 @@ function Planets.prepare(surface)
         local pad = {}
         for x=-5,5 do
             for y=8,21 do
-                pad[#pad+1] = {name=ground.vulcanus,position={x,y}}
+                pad[#pad+1] = {name=ground[planet],position={x,y}}
             end
         end
         surface.set_tiles(pad, true, false)
-        patch(surface, 'coal', 0, 16, 100000000)
+        patch(surface, planet == 'gleba' and 'stone' or 'coal', 0, 16, 100000000)
+    end
+    if planet == 'vulcanus' then
+        patch(surface, 'calcite', -7, -15, 100000000)
         patch(surface, 'tungsten-ore', 7, -15, 100000000)
         place(surface, 'sulfuric-acid-geyser', 0, -16, 15000000)
         for x = -8, 8, 4 do place(surface, 'big-volcanic-rock', x, -7) end

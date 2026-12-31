@@ -1,0 +1,46 @@
+-- 只在本图 ui.screens.scene 使用。保留框架场景页和双标签路由。
+local Base = require("ui.screens.scene")
+local Maps = require("maps.init")
+local Panel = require("ui.components.panel")
+local H = require("ui.helpers")
+local T = require("ui.tokens")
+
+local Screen = {}
+for key, value in pairs(Base) do Screen[key] = value end
+
+local function draw_guide(panel, map)
+  if panel.frame.tags.scene_tab ~= "map" then return end
+  local body = panel.content
+  -- 保留居中标题和分隔线，替换本图的简短说明。
+  local summary = body.sf_map_summary
+  if summary then summary.destroy() end
+  local text_width = math.floor(panel.width * 3 / 4)
+  for i, row in ipairs(map.guide) do
+    local group = body.add{type="flow", direction="vertical", name="sf_" .. map.id .. "_guide_" .. i}
+    group.style.width = panel.width - 100
+    group.style.vertical_spacing = 0
+    local header = H.section(group, row.icon or "side_menu_map_icon", row.title,
+      nil, row.color or T.color.header_online)
+    if i == 1 then header.style.top_margin = 0 end
+    header.style.bottom_margin = 2
+    H.label(group, row.text, {width=text_width, wrap=true, color=T.color.text_primary})
+  end
+end
+
+function Screen.build(player, panel, props)
+  Base.build(player, panel, props)
+  draw_guide(panel, props.map)
+end
+Screen.resize = Screen.build
+
+function Screen.on_click(player, event)
+  local frame = Panel.get(player)
+  local before = frame and frame.tags.scene_tab
+  local handled, changed = Base.on_click(player, event)
+  if handled and frame and frame.valid and before ~= frame.tags.scene_tab then
+    draw_guide(Panel.parts(frame), Maps.active())
+  end
+  return handled, changed
+end
+
+return Screen

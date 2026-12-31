@@ -50,7 +50,7 @@ local tungsten,acid='tungsten-ore','sulfuric-acid-geyser'
 local solid={
     [iron]={6,12,4,1.5}, [copper]={6,12,4,1.5}, stone={6,12,4,1.5},
     coal={6,10,3.5,1.5}, [uranium]={5,9,2.5,1}, [tungsten]={6,11,2,1.25},
-    calcite={4,8,2,1}, scrap={7,13,4,2}
+    calcite={4,8,2,1}, scrap={7,13,6,3}
 }
 
 function Public.amount(name,x,y,mixed)
