@@ -9,11 +9,22 @@ return {
   name = "以物换地",
   -- 原档用时（tick）及当时的贡献顺序，仅在每份存档中导入一次。
   initial_records = {
-    first_outer_planet = {ticks=3546011, ids={"RUI51", "LymBAOBEI", "autospace", "BlackEagleoht"}},
+    -- 第 2 代达成时保存前四名。按指定用达成前约 3 小时 19 分的 Y 备份补第五、六名。
+    first_outer_planet = {
+      ticks=3546011, achieved_tick=3547011, recorded_limit=4,
+      players={
+        {name="RUI51", built=1902, mined=1194, walk_m=129875, kills=1741, deaths=6, kill_score=37570, online_ticks=2528114, online_total=2528166, coins=106347, score=100713},
+        {name="LymBAOBEI", built=4867, mined=2927, walk_m=71304, kills=558, deaths=2, kill_score=8510, online_ticks=3163869, online_total=3164921, coins=103063, score=69401},
+        {name="autospace", built=5784, mined=6745, walk_m=77872, kills=98, deaths=0, kill_score=2110, online_ticks=2504654, online_total=2504654, coins=104337, score=66290},
+        {name="BlackEagleoht", built=3014, mined=1397, walk_m=35818, kills=772, deaths=0, kill_score=10465, online_ticks=1076481, online_total=1076481, coins=18893, score=52930},
+        {name="hijackerfr", built=1720, mined=952, walk_m=92980, kills=174, deaths=6, kill_score=2115, online_ticks=2121483, score=26126},
+        {name="aoifijspfjasfsffa", built=470, mined=541, walk_m=18859, kills=3, deaths=2, kill_score=15, online_ticks=422874, score=5700},
+      },
+    },
     reach_edge = {ticks=14245528, ids={"autospace", "RUI51", "hijackerfr", "BlackEagleoht"}},
     victory = {ticks=24368467, ids={"autospace", "RUI51", "hijackerfr", "BlackEagleoht", "kingvigor", "LymBAOBEI"}},
   },
-  desc = "向蓝箱交货，解锁相邻地块。每块地增加 3 金/分钟，最多计 300 块。多人按有效人数分配。开局保护 4 小时后，每 10 分钟突袭出生市场。摧毁出生市场后，本地图重置。倒计时 5 秒，受损时可用维修包修复。三星各限 64×64，需前往当地挖掘解锁科技。科研产能 44 级或采矿产能 222 级即可通关。",
+  desc = "向蓝箱交货，解锁相邻地块。每块地增加 3 金/分钟，最多计 300 块。多人按有效人数分配。开局保护 4 小时后，每 10 分钟突袭出生市场。摧毁出生市场后，本地图重置。倒计时 5 秒，受损时可用维修包修复。三星各限 80×80，需前往当地挖掘解锁科技。科研产能 44 级或采矿产能 222 级即可通关。",
   intro = "从一块小岛起步，大家向蓝箱交货，一起向外拓展。",
   order = 1,
   features = { nuclear_safety = true },

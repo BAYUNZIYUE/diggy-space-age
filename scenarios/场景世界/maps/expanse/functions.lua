@@ -322,7 +322,7 @@ local tier_lockers = {
     [6] = space_age and 'metallurgic-science-pack',
     [7] = space_age and 'electromagnetic-science-pack',
     [8] = space_age and 'agricultural-science-pack',
-    [9] = space_age and 'cryogenic-science-pack',
+    -- 九号井只把玄冥物品混入抽取池，不额外强制交低温瓶。
     [10] = space_age and 'promethium-science-pack'
 }
 
@@ -331,15 +331,10 @@ local function calculate_tier(expanse, left_top)
     for tier, limit in ipairs(tier_limits) do
         if distance < limit then return tier, distance end
     end
-    if not space_age or distance <= 210 then return 5, distance end
-    if distance >= 300 then
-        return expanse.unlocked_biomes >= 3 and 10 or 5, distance
-    end
-
-    -- 中环按原象限顺序轮换三颗星球，未解锁的科技包仍退回第五档。
-    local quadrant = 1 + (left_top.x < 0 and 2 or 0) + (left_top.y < 0 and 1 or 0)
-    local tier = 6 + (expanse.biome_offset + quadrant) % 3
-    return tier <= 5 + expanse.unlocked_biomes and tier or 5, distance
+    if not space_age or distance<224 then return 5,distance end
+    if distance>=400 and expanse.silos[10] then return 10,distance end
+    if distance>=300 and expanse.silos[9] then return 9,distance end
+    return Terrain.region(expanse,left_top),distance
 end
 
 -- 封锁边界只登记位置，不挂报价。解锁时仅处理本方向已探索的边，不扫描地图。
@@ -348,7 +343,7 @@ local function add_edge(expanse, surface, position, created, retry)
     local target = get_left_top(expanse,position,surface)
     if not target then return end
     local region = Terrain.region(expanse,target)
-    if region > 5+expanse.unlocked_biomes then
+    if not Terrain.accessible(expanse,target) then
         local edges = expanse.locked_edges[region]
         edges[#edges+1] = position
         return
@@ -405,9 +400,7 @@ end
 function Public.expand(expanse, left_top)
     local key = left_top.x .. '_' .. left_top.y
     if expanse.grid[key] or not Terrain.accessible(expanse,left_top) then return false end
-    local tier = calculate_tier(expanse, left_top)
-    local region = Terrain.region(expanse,left_top)
-    local custom_tier = region == 5 and math.min(5,tier) or region
+    local tier,distance = calculate_tier(expanse, left_top)
     local square_size = expanse.square_size
 
     local source_surface = game.surfaces[expanse.source_surface]
@@ -432,7 +425,7 @@ function Public.expand(expanse, left_top)
             destination_surface = surface,
             clone_tiles = true,
             clone_entities = not spawn,
-            clone_decoratives = not spawn and region == 5,
+            clone_decoratives = not spawn and Terrain.region(expanse,left_top) == 5,
             clear_destination_entities = false,
             clear_destination_decoratives = true,
             expand_map = true
@@ -449,6 +442,9 @@ function Public.expand(expanse, left_top)
         end
         surface.set_tiles(ground, true)
     end
+    local discovered=Terrain.discover(expanse,surface,left_top,distance)
+    local region=Terrain.region(expanse,left_top)
+    local custom_tier=region==5 and math.min(5,tier) or region
     Deposits.prepare(area)
     local positions = {
         { x = left_top.x + math.random(1, square_size - 2), y = left_top.y },
@@ -461,13 +457,14 @@ function Public.expand(expanse, left_top)
     for _, position in ipairs(positions) do
         add_edge(expanse,surface,position,created_chests)
     end
-    local before = expanse.unlocked_biomes
     Terrain.convert_tiles(surface, left_top, custom_tier, square_size)
     Terrain.convert_entities(surface, left_top, custom_tier, square_size)
     Terrain.convert_decoratives(surface, left_top, custom_tier, square_size)
-    Terrain.place_special_tiered_object(expanse, tier == 10 and 10 or custom_tier, surface, left_top, custom_tier)
-    if expanse.unlocked_biomes > before then
-        local id=5+expanse.unlocked_biomes
+    if not discovered then
+        Terrain.place_special_tiered_object(expanse,custom_tier,surface,left_top)
+    end
+    if discovered and expanse.locked_edges[discovered] then
+        local id=discovered
         for _,position in ipairs(expanse.locked_edges[id]) do
             add_edge(expanse,surface,position,created_chests,true)
         end

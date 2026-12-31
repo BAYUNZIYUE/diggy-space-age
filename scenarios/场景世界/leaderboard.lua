@@ -94,7 +94,7 @@ function LB.clear(preset_id, category_id)
   return true
 end
 
-function LB.record(category_id, achieved_tick, run, players)
+function LB.record(category_id, achieved_tick, run, players, recorded_limit)
   if not run or not run.active then
     return false
   end
@@ -117,6 +117,7 @@ function LB.record(category_id, achieved_tick, run, players)
     run_id = run.id,
     preset_id = preset_id,
     players = players or {},
+    recorded_limit = recorded_limit,
   }
 
   table.sort(records, function(a, b)
@@ -139,14 +140,35 @@ function LB.record(category_id, achieved_tick, run, players)
   return true
 end
 
+-- 仅给已导入、用时和前缀名单完全相同的原档追加指定的备份名次。
+local function supplement(record, item)
+  local limit = item.recorded_limit
+  if not limit or not item.players or #item.players <= limit or record.run_id ~= 0
+      or record.ticks ~= item.ticks or #(record.players or {}) ~= limit then return false end
+  for i=1,limit do
+    if record.players[i].name ~= item.players[i].name then return false end
+  end
+  for i, source in ipairs(item.players) do
+    local saved = record.players[i] or {}
+    for key, value in pairs(table.deepcopy(source)) do
+      if saved[key] == nil then saved[key] = value end
+    end
+    record.players[i] = saved
+  end
+  record.recorded_limit = limit
+  record.achieved_tick = item.achieved_tick or record.achieved_tick
+  return true
+end
+
 -- 0 代保留给原档成绩，不占用新场景从 1 开始的局号。
 function LB.seed()
   storage.lb_imported = storage.lb_imported or {}
   for _, map in ipairs(Config.presets) do
-    if map.initial_records and not storage.lb_imported[map.id] then
+    local imported = storage.lb_imported[map.id]
+    if map.initial_records then
       for _, category in ipairs(Config.categories) do
         local item = map.initial_records[category.id]
-        if item then
+        if item and (not imported or item.recorded_limit) then
           -- 原档有统计时一并保留。存档使用独立副本，兼容只有有序名单的历史成绩。
           local players = {}
           if item.players then
@@ -154,8 +176,13 @@ function LB.seed()
           else
             for i, id in ipairs(item.ids) do players[i] = {name=id} end
           end
-          local duplicate = false
+          local duplicate = imported
           for _, old in ipairs(LB.get_records(map.id, category.id)) do
+            if supplement(old, item) then
+              duplicate = true
+              if LB.on_record_changed then LB.on_record_changed(map.id) end
+              break
+            end
             if old.ticks == item.ticks and #(old.players or {}) == #players then
               local same = true
               for i, player in ipairs(players) do
@@ -166,7 +193,7 @@ function LB.seed()
           end
           if not duplicate then
             local achieved = item.achieved_tick or item.ticks
-            LB.record(category.id, achieved, {active=true, id=0, start_tick=achieved-item.ticks, preset_id=map.id}, players)
+            LB.record(category.id, achieved, {active=true, id=0, start_tick=achieved-item.ticks, preset_id=map.id}, players, item.recorded_limit)
           end
         end
       end

@@ -2,6 +2,7 @@
 local Event = require("utils.event")
 local Reset = require("reset")
 local Expanse = require("maps.expanse.main")
+local raffle=require('maps.expanse.price_raffle')
 local terrain=require('maps.expanse.terrain')
 
 local samples = {
@@ -42,9 +43,12 @@ local function check_samples(p)
   for _,name in ipairs({"vulcanus","fulgora","gleba"}) do
     local surface = game.surfaces[name]
     local settings = surface.map_gen_settings
-    assert(settings.width==64 and settings.height==64)
-    for _,pos in ipairs({{-33,0},{32,0},{0,32},{0,-33}}) do
+    assert(settings.width==80 and settings.height==80)
+    for _,pos in ipairs({{-41,0},{40,0},{0,40},{0,-41}}) do
       assert(surface.get_tile(pos).name=="out-of-map")
+    end
+    for _,pos in ipairs({{-40,0},{39,0},{0,39},{0,-40}}) do
+      assert(surface.get_tile(pos).name~="out-of-map",name..' inner edge '..serpent.line(pos))
     end
     assert(storage.markets[name].entity.valid)
   end
@@ -58,6 +62,8 @@ local function check_samples(p)
   patch(v,'tungsten-ore',7,-15,4000000)
   patch(v,'calcite',-7,-15,4000000)
   patch(v,'coal',0,16,4000000)
+  patch(g,'stone',0,16,4000000)
+  assert(g.can_place_entity{name='electric-mining-drill',position={0.5,16.5},force=p.force})
   local market = storage.markets.vulcanus.entity.position
   assert(16.5-market.y >= 10 and math.abs(market.x-0.5)<=1)
   assert(v.count_entities_filtered{name='coal',area={{-2,-13},{3,-8}}}==0)
@@ -108,7 +114,7 @@ local function check_samples(p)
     if e.stack.name=="pentapod-egg" then eggs=eggs+e.stack.count end
   end
   assert(eggs>0)
-  log("[world] 三星 64×64，7 项科技实挖通过，虫卵 "..eggs)
+  log("[world] 三星 80×80，7 项科技实挖通过，虫卵 "..eggs)
 end
 
 local function check_regions()
@@ -347,7 +353,14 @@ local function check_deposits()
   Deposits.generate(state,s,origin,7,12345)
   local area={{96,90},{112,106}}
   local under=s.find_entities_filtered{type='resource',area=area}
-  assert(#under>=36 and state.ore_guarantees.scrap==0)
+  local rich_scrap=0
+  for _,ore in ipairs(under) do
+    if ore.name=='scrap' and ore.amount>=7500 then rich_scrap=rich_scrap+1 end
+  end
+  assert(rich_scrap>=36 and state.ore_guarantees.scrap==0)
+  assert(Deposits.amount('scrap',300,0,false)==20400)
+  assert(Deposits.amount('scrap',300,0,true)==2100)
+  log('[audit] Nauvis scrap at 300: natural 20400, mixed 2100, 36 guaranteed cells OK')
   for _,t in ipairs(water) do t.name='landfill' end
   s.set_tiles(water,true)
   assert(#under==s.count_entities_filtered{type='resource',area=area})
@@ -395,7 +408,7 @@ local function stress()
   check_spawn(p,s)
   local closed=script.get_event_handler(defines.events.on_gui_closed)
   local state = storage.tokens.maps_expanse_main
-  assert(state.unlocked_biomes==0 and not state.gleba_soils)
+  assert(not next(state.silos) and not state.gleba_soils)
   local directions={}
   for _,d in ipairs({{1,0},{-1,0},{0,1},{0,-1}}) do
     local id=terrain.region(state,{x=d[1]*225,y=d[2]*225})
@@ -403,32 +416,64 @@ local function stress()
     directions[id]=d
     for i=1,128 do
       local pos={x=d[1]*16*i,y=d[2]*16*i}
-      assert(terrain.region(state,pos)==(i<=13 and 5 or id))
-      assert(terrain.accessible(state,pos)==(i<=13 or id==5))
+      assert(terrain.region(state,pos)==(i<=12 and 5 or id))
+      assert(terrain.accessible(state,pos)==(i<=12 or id==5))
     end
   end
-  -- 先抵达封锁边界，再由新地开井，验证无需重新开地就会补出蓝箱。
-  state.tiered_specials[5].unlocks=0
-  for i=1,13 do open_cell(s,closed,directions[8],i) end
-  assert(#state.locked_edges[8]>0)
-  for _,c in pairs(state.containers) do assert(terrain.accessible(state,c.left_top)) end
-  state.tiered_specials[5].unlocks=5
-  for id=5,8 do
-   local direction=directions[id]
-   for i=id==8 and 14 or 1,64 do
-    local before = state.unlocked_biomes
-    open_cell(s,closed,direction,i)
-    if before == 0 then
-      assert(s.count_entities_filtered{name={"sulfuric-acid-geyser","tungsten-ore","scrap"}}==0)
-    elseif before == 1 then
-      assert(s.count_entities_filtered{name="scrap"}==0)
+  -- 逆序开井，核对实际蓝箱报价和井所在的地形。
+  local function open(id,i)
+    local d=directions[id]
+    local c
+    for _,v in pairs(state.containers) do
+      if not v.is_pair_copy and v.left_top.x==d[1]*16*i and v.left_top.y==d[2]*16*i then c=v break end
     end
-    if before < 3 then assert(not state.gleba_soils) end
-   end
-   log("[stress] lands="..Expanse.get_ui_state(p).size)
+    assert(c,'missing '..id..'/'..i)
+    local expected=i<2 and 1 or i<4 and 2 or i<6 and 3 or i<10 and 4 or i<14 and 5 or i>=25 and state.silos[10] and 10 or i>=19 and state.silos[9] and 9 or id
+    assert(c.tier==expected,'报价 '..id..'/'..i..' got '..c.tier..' expected '..expected)
+    local pack=({[5]='space',[6]='metallurgic',[7]='electromagnetic',[8]='agricultural',[10]='promethium'})[expected]
+    if pack then
+      local ok=false
+      for _,v in pairs(c.price) do
+        if v.name==pack..'-science-pack' and v.quality=='normal' and v.count>=10 then ok=true end
+      end
+      assert(ok,'缺少固定科技包 '..pack)
+    end
+    open_cell(s,closed,d,i)
   end
-  assert(Expanse.get_ui_state(p).size==257)
-  assert(state.unlocked_biomes==3 and state.gleba_soils)
+  for _,id in ipairs{8,6,5,7} do
+    assert(not state.silos[id])
+    for i=1,14 do open(id,i) end
+    local pos=assert(state.silos[id])
+    local d=directions[id]
+    local r=pos.x*d[1]+pos.y*d[2]
+    assert(r>=150 and r<=192 and terrain.region(state,pos)==id)
+    if id==8 then
+      -- 单方向深入到 400 格之外，不允许跳过另三座井直接开启混合池。
+      for i=15,64 do open(id,i) end
+    end
+    assert(not state.silos[9] and not state.silos[10])
+  end
+  for _,id in ipairs{5,6,7} do
+    for i=15,64 do open(id,i) end
+  end
+  assert(Expanse.get_ui_state(p).size==257 and state.gleba_soils)
+  for id=5,10 do
+    local pos=assert(state.silos[id])
+    local r=math.sqrt(pos.x^2+pos.y^2)
+    if id==9 then assert(r>=300 and r<=350) elseif id==10 then assert(r>=400) end
+    local well=assert(s.find_entities_filtered{name='rocket-silo',position={pos.x+7.5,pos.y+7.5},radius=1}[1],'missing silo '..id..' count '..s.count_entities_filtered{name='rocket-silo'})
+    assert(not well.destructible and not well.minable_flag and well.quality.name=='legendary')
+  end
+  for id,item in ipairs({'space','metallurgic','electromagnetic','agricultural','cryogenic','promethium'}) do
+    local wanted=item..'-science-pack'
+    local blocked=setmetatable({},{__index=function(_,k) return k~=wanted end})
+    for t=5,10 do
+      local stack=raffle.roll_item_stack(100000,t,blocked)
+      local allowed=t==id+4 or (t>=9 and id+4<=t)
+      assert((not not stack)==allowed,wanted..' tier '..t)
+    end
+  end
+  log('[audit] 257 lands, 8/6/5/7, 224 boundary and 9/10 OK')
   local tags = {}
   for _,tag in pairs(p.force.find_chart_tags(s)) do
     if tag.icon then tags[tag.text]=tag.icon.name end
@@ -509,7 +554,7 @@ local function stress()
   assert(#game.forces.player.find_chart_tags(game.surfaces.nauvis)==0,"重置后旧井标记残留")
   assert(Expanse.get_invasion_info().waves==0 and #Expanse.get_chests()==4)
   local state = storage.tokens.maps_expanse_main
-  assert(state.unlocked_biomes==0 and not state.gleba_soils and state.ore_guarantees.calcite==18 and state.ore_guarantees.uranium_left==3)
+  assert(not next(state.silos) and not state.gleba_soils and state.ore_guarantees.calcite==18 and state.ore_guarantees.uranium_left==3)
   assert(not next(state.ore_centers) and state.oil_credit==0)
   check_spawn(game.players[1], game.players[1].surface)
   check_samples(game.players[1])

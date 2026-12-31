@@ -307,6 +307,7 @@ function Stats.snapshot(name)
   }
 end
 
+-- 在线面板传 true；里程碑传 false，保留达成前已经离线的玩家。
 function Stats.all_snapshots(online_only)
   Stats.ensure()
   local list = {}
@@ -328,10 +329,13 @@ end
 function Stats.top_players(count)
   Stats.tick(true)
   local threshold = Config.score.active_threshold_ticks
-  local snapshots = Stats.all_snapshots()
+  -- 用本局全员统计。连接状态只供查看达成时的明细，不参与资格判断。
+  local snapshots = Stats.all_snapshots(false)
   local result = {}
   for _, snapshot in ipairs(snapshots) do
     if snapshot.active_ticks >= threshold then
+      local player = get_player(snapshot.name)
+      snapshot.offline = not (player and player.connected)
       result[#result + 1] = snapshot
       if #result == (count or Config.leaderboard.top_players) then break end
     end

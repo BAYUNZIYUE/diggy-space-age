@@ -117,7 +117,7 @@ local function check_basic(player)
   assert(map.name == "危险矿场" and map.order == 2, "地图名称或顺序错误")
   assert(map.map_gen_preset == "default", "生成预设错误")
   assert(map.victory == nil, "应使用框架默认通关条件")
-  assert(Maps.entry_message(map) == "你已进入地图 2「危险矿场」。建议优先在雷神和地球地形建厂。发现祝融 600 秒后，祝融地形出现撼地虫。发现句芒 600 秒后，句芒地形出现五足虫。仅煤矿限制建造，其他矿物不受此限制。星球发现 2 倍，其他科技 10 倍。保护 1 小时后每 20 分钟突袭，污染开地另有 5% 概率触发。",
+  assert(Maps.entry_message(map) == "你已进入地图 2「危险矿场」。建议优先在雷神和地球地形建厂。发现祝融 600 秒后，祝融地形出现撼地虫。发现句芒 600 秒后，句芒地形出现五足虫。新地星背景煤和煤石混矿中的煤均限制建造，外星煤矿不受限。星球发现 2 倍，其他科技 10 倍。保护 1 小时后每 20 分钟突袭，污染开地另有 5% 概率触发。",
     "进入地图介绍文本错误")
   assert(map.economy.time_income == true and map.economy.research_income == true, "金币收益开关错误")
   assert(map.economy.research_multiplier == 5, "科技倍率错误")
@@ -287,11 +287,29 @@ local function check_planets()
     check_control("vulcanus", key, 0.17, 0.17, 0.17)
   end
   check_control("fulgora", "scrap", 0.17, 0.17, 0.17)
-  check_control("fulgora", "fulgora_islands", 6, 1 / 6, 1)
+  check_control("fulgora", "fulgora_islands", 0.17, 1 / 6, 1)
   check_control("gleba", "gleba_enemy_base", 6, 6, 1)
   check_control("vulcanus", "vulcanus_volcanism", 1, 1, 1)
   for _, key in ipairs({ "gleba_stone", "gleba_water", "gleba_plants" }) do
     check_control("gleba", key, 1, 1, 1)
+  end
+  local gleba = game.surfaces.gleba
+  gleba.request_to_generate_chunks({0,0}, 12)
+  gleba.force_generate_chunk_requests()
+  for _, pair in ipairs({{"natural-yumako-soil","yumako-tree"}, {"natural-jellynut-soil","jellystem"}}) do
+    local total = 0
+    for chunk in gleba.get_chunks() do
+      if gleba.is_chunk_generated(chunk) then
+        local n = gleba.count_tiles_filtered { area=chunk.area, name=pair[1] }
+        assert(n <= 171, "单块果土超出六分之一：" .. pair[1])
+        total = total + n
+      end
+    end
+    local plants = gleba.find_entities_filtered { name=pair[2] }
+    assert(total > 0 and #plants > 0, "句芒出生地缺少天然果土或果树：" .. pair[1])
+    for _, plant in ipairs(plants) do
+      assert(gleba.get_tile(plant.position).name == pair[1], "果树与土壤不匹配：" .. pair[2])
+    end
   end
 
   -- 玄冥：原生可去，不限制尺寸，所有资源控制 300%，无额外翻倍。
@@ -362,6 +380,7 @@ local function check_terrain_and_resources(player, state)
 
   local area = { { -256, -256 }, { 256, 256 } }
   local seen = {}
+  local rich_coal, background = 0, 0
   local sulfur_count = 0
   local forbidden = {
     "lava", "lava-hot", "oil-ocean-shallow", "oil-ocean-deep", "oil-ocean-shallow-2", "oil-ocean-deep-2",
@@ -444,11 +463,37 @@ local function check_terrain_and_resources(player, state)
       assert(e.amount >= lo and e.amount <= hi, "硫酸泉储量不符合 size=1/3 公式：" .. tostring(e.amount))
     end
     if name == "coal" then
-      local expected = coal_amount_expected(e.position.x, e.position.y)
+      local x, y = math.floor(e.position.x), math.floor(e.position.y)
+      local expected = coal_amount_expected(x,y) / 2
+      if e.amount > 50 then
+        expected = 1.5 * (x*x+y*y)^0.85
+        rich_coal = rich_coal + 1
+      else
+        background = background + 1
+      end
       assert(math.abs(e.amount - expected) <= 2, "煤矿分段储量错误 @" .. e.position.x .. "," .. e.position.y
         .. " got=" .. tostring(e.amount) .. " expect=" .. tostring(expected))
     end
   end
+
+  assert(rich_coal > 0 and background > 0, "初始区未同时生成煤石混矿和减半的背景煤")
+  -- 只检查完整落在初始开发区的 80 格区域，跨区块的同一圆环不能断开或混色。
+  local rings = {}
+  for _, tile in ipairs(s.find_tiles_filtered{area=area,name={"natural-yumako-soil","natural-jellynut-soil"}}) do
+    local p = tile.position
+    assert(shape_obj.theme_at(p.x+0.5,p.y+0.5)=="gleba", "其他地形出现果土")
+    local x, y = math.floor(p.x/80), math.floor(p.y/80)
+    if x >= -3 and x < 3 and y >= -3 and y < 3 then
+      local key = x .. ":" .. y
+      local ring = rings[key] or {name=tile.name, count=0}
+      assert(tile.name == ring.name, "两种果土在同一环中混合")
+      ring.count = ring.count + 1
+      rings[key] = ring
+    end
+  end
+  assert(next(rings), "新地星句芒地形没有独立果土环")
+  for _, ring in pairs(rings) do assert(ring.count == 280, "果土环不完整：" .. ring.count) end
+  logf("煤石混矿与背景煤分开计量、两种果土独立成环通过")
 
   -- 初始 512×512 的祝融地形必须有钨矿与方解石保底矿（不依赖 Perlin 概率）。
   assert((seen["tungsten-ore@vulcanus"] or 0) > 0, "初始祝融地形缺少保底钨矿")
@@ -732,6 +777,15 @@ local function check_build_on_resources(player)
   local pos = { 16.5, 12.5 }
   local machine = "assembling-machine-2"
   local before = player.get_item_count(machine)
+  local vulcanus = game.surfaces.vulcanus
+  local site = assert(vulcanus.find_non_colliding_position(machine, {0,0}, 64, 1))
+  local remote_coal = assert(vulcanus.create_entity{name="coal", position=site, amount=5000})
+  local remote_machine = assert(vulcanus.create_entity{name=machine, position=site, force=force})
+  raise_built(remote_machine, player)
+  assert(remote_machine.valid and remote_coal.valid and player.get_item_count(machine)==before,
+    "实际祝融星煤矿仍然禁建或误退款")
+  remote_machine.destroy()
+  remote_coal.destroy()
   for _, name in ipairs({ "copper-ore", "stone", "uranium-ore", "tungsten-ore", "calcite", "scrap",
       "crude-oil", "sulfuric-acid-geyser" }) do
     local ore = assert(s.create_entity { name = name, position = pos, amount = 10000 })
@@ -744,7 +798,7 @@ local function check_build_on_resources(player)
 
   -- 中心是铁矿，只有建筑边角压煤。采掉这一格煤后原地重建。
   local iron = assert(s.create_entity { name = "iron-ore", position = pos, amount = 1000 })
-  local coal = assert(s.create_entity { name = "coal", position = { 17.5, 13.5 }, amount = 1000 })
+  local coal = assert(s.create_entity { name = "coal", position = { 17.5, 13.5 }, amount = 25000 })
   local blocked = assert(s.create_entity { name = machine, position = pos, force = force })
   raise_built(blocked, player)
   assert(not blocked.valid and player.get_item_count(machine) == before + 1, "混合矿区边角压煤未拦截退款")
@@ -1325,7 +1379,7 @@ local function check_restore(player)
   end
   local v = game.surfaces.vulcanus
   local vmgs = v.map_gen_settings
-  assert(vmgs.width == 64 and vmgs.height == 64, "以物换地应把祝融限为 64×64")
+  assert(vmgs.width == 80 and vmgs.height == 80, "以物换地应把祝融限为 80×80")
   for _, key in ipairs({ "vulcanus_coal", "calcite", "tungsten_ore", "sulfuric_acid_geyser" }) do
     check_control("vulcanus", key, 1, 1, 1)
   end

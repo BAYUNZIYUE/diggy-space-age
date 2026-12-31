@@ -349,12 +349,12 @@ local function build_item_worths()
     return item_worths
 end
 
--- 估值表只构造一次。1～5 档逐档累加，6～9 档只抽本档，10 档合并全部物品。
+-- 估值表只构造一次。1～5 档逐档累加，6～8 档只抽本档，9、10 档分别合并截至该档的物品。
 -- 每档独立保存当时的单价，后续档位出现同名物品时不能改写前面的报价。
 local pools, worths = {}, {}
 for tier, entries in ipairs(build_item_worths()) do
     for name, value in pairs(entries) do worths[name] = value end
-    local source = (tier <= 5 or tier == 10) and worths or entries
+    local source = (tier <= 5 or tier >= 9) and worths or entries
     local pool = {}
     for name, value in pairs(source) do
         pool[#pool + 1] = {name = name, worth = value}

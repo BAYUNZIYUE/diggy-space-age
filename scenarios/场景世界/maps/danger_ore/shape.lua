@@ -170,13 +170,64 @@ end
 local function coal_amount(x, y)
   local r = sqrt(x * x + y * y)
   if r < 256 then
-    return 40 + 0.15 * (r - 128)
+    return (40 + 0.15 * (r - 128)) / 2
   elseif r < 512 then
-    return 59 + 0.08 * (r - 256)
+    return (59 + 0.08 * (r - 256)) / 2
   elseif r < 1024 then
-    return 80 + 0.04 * (r - 512)
+    return (80 + 0.04 * (r - 512)) / 2
   end
-  return 100
+  return 50
+end
+
+-- 每个 80 格区域只生成一种果土。圆环面积约占 4.3%，两个环之间留出普通地形。
+-- 按世界坐标选中心，跨区块加载仍是同一圈。缓存仅加速计算，不影响生成顺序。
+local function gleba_land(base, seed, water)
+  local cache = {}
+  local function choose(rx, ry)
+    local ring = {rx=rx, ry=ry}
+    for i=1,4 do
+      local cx = rx*80 + 20 + floor(bitmix(seed, rx, ry, i, 211) * 40)
+      local cy = ry*80 + 20 + floor(bitmix(seed, rx, ry, i, 212) * 40)
+      local clear = cx*cx + cy*cy > 142*142
+      if clear then
+        for dx=-13,13 do
+          for dy=-13,13 do
+            local d2 = dx*dx + dy*dy
+            if d2 >= 81 and d2 <= 169 and water(cx+dx+0.5, cy+dy+0.5) then
+              clear = false
+              break
+            end
+          end
+          if not clear then break end
+        end
+      end
+      if clear then
+        ring.x, ring.y = cx, cy
+        ring.soil = (rx+ry+seed)%2 == 0 and "natural-yumako-soil" or "natural-jellynut-soil"
+        break
+      end
+    end
+    return ring
+  end
+  return function(x, y, world)
+    local rx, ry = floor(x/80), floor(y/80)
+    local key = rx%8 + 8*(ry%8)
+    local ring = cache[key]
+    if not ring or ring.rx ~= rx or ring.ry ~= ry then
+      ring = choose(rx, ry)
+      cache[key] = ring
+    end
+    if ring.x then
+      local dx, dy = world.x-ring.x, world.y-ring.y
+      local d2 = dx*dx + dy*dy
+      if d2 >= 81 and d2 <= 169 then return ring.soil end
+    end
+    local tile = base(x,y)
+    -- 只替换原果土的两个噪声区间，其他地表不挪位。
+    if tile == "natural-yumako-soil" then return "midland-yellow-crust-4" end
+    if tile == "natural-jellynut-soil" then return "lowland-red-vein" end
+    return tile
+  end
 end
 
 -- 重新构建形状；theme_order 是已按种子洗牌好的 4 个主题名。
@@ -215,21 +266,28 @@ function Shape.build(seed, theme_order)
     end
   end
 
+  local mixed_amount = b.exponential_value(0, 1.5, 1.7)
   local iron_ratios = {
-    { resource = b.resource(b.full_shape, "iron-ore", b.exponential_value(0, 1.5, 1.7)), weight = 80 },
-    { resource = b.resource(b.full_shape, "copper-ore", b.exponential_value(0, 1.5, 1.7)), weight = 0 },
-    { resource = b.resource(b.full_shape, "stone", b.exponential_value(0, 1.5, 1.7)), weight = 40 },
+    { resource = b.resource(b.full_shape, "iron-ore", mixed_amount), weight = 80 },
+    { resource = b.resource(b.full_shape, "copper-ore", mixed_amount), weight = 0 },
+    { resource = b.resource(b.full_shape, "stone", mixed_amount), weight = 40 },
   }
   local copper_ratios = {
-    { resource = b.resource(b.full_shape, "iron-ore", b.exponential_value(0, 1.5, 1.7)), weight = 0 },
-    { resource = b.resource(b.full_shape, "copper-ore", b.exponential_value(0, 1.5, 1.7)), weight = 80 },
-    { resource = b.resource(b.full_shape, "stone", b.exponential_value(0, 1.5, 1.7)), weight = 40 },
+    { resource = b.resource(b.full_shape, "iron-ore", mixed_amount), weight = 0 },
+    { resource = b.resource(b.full_shape, "copper-ore", mixed_amount), weight = 80 },
+    { resource = b.resource(b.full_shape, "stone", mixed_amount), weight = 40 },
   }
 
   local common_layers = {
     make_solid_patch(iron_ratios, next_seed()),
     make_solid_patch(copper_ratios, next_seed()),
   }
+  -- 独立噪声和逐格抽签，不改变旧矿层的种子序号或区块随机序列。
+  local mixed_coal = make_resource_patch(1/24, 0.50, function(_, _, world)
+    local wx, wy = world.x, world.y
+    local name = bitmix(seed, wx, wy, 1, 310) < 2/3 and "coal" or "stone"
+    return {name=name, amount=mixed_amount(wx, wy), enable_tree_removal=false}
+  end, seed*3 + 119)
   local function scaled_euclidean_value(base, mult, factor)
     local fn = b.euclidean_value(base, mult)
     return function(wx, wy)
@@ -337,6 +395,7 @@ function Shape.build(seed, theme_order)
     local def = THEME_BY_NAME[name]
     assert(def, "未知地形主题：" .. tostring(name))
     local land = tile_builder(def.tiles)
+    if name == "gleba" then land = gleba_land(land, seed, water_shape) end
     local layers = {}
     if name == "vulcanus" then
       -- 保底矿优先于混矿与背景煤矿。
@@ -353,6 +412,7 @@ function Shape.build(seed, theme_order)
     elseif name == "fulgora" then
       layers[#layers + 1] = scrap_layer
     end
+    layers[#layers + 1] = mixed_coal
     layers[#layers + 1] = coal_resource
     local ore_shape = b.any(layers)
     local theme_shape = b.apply_entity(land, ore_shape)
