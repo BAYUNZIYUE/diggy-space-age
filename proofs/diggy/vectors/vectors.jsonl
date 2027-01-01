@@ -1156,11 +1156,11 @@
 {"kind":"kernel","R":10,"ox":11,"oy":1,"cell_weight":4,"weight_sum":848,"kernel_micro":1179}
 {"kind":"kernel","R":10,"ox":11,"oy":2,"cell_weight":4,"weight_sum":848,"kernel_micro":1179}
 {"kind":"kernel","R":10,"ox":11,"oy":3,"cell_weight":2,"weight_sum":848,"kernel_micro":590}
-{"kind":"quality","level":0,"R":5}
-{"kind":"quality","level":1,"R":6}
-{"kind":"quality","level":2,"R":7}
-{"kind":"quality","level":3,"R":8}
-{"kind":"quality","level":5,"R":10}
+{"kind":"quality","level":0,"R":7}
+{"kind":"quality","level":1,"R":8}
+{"kind":"quality","level":2,"R":9}
+{"kind":"quality","level":3,"R":11}
+{"kind":"quality","level":5,"R":13}
 {"kind":"stress","id":"warning_minus_1","open_micro":825000,"supports":[[1,1]],"floor_centi":0,"stress":329999999,"warning":false,"collapse":false,"expiry":"cancel"}
 {"kind":"stress","id":"warning_exact","open_micro":825000,"supports":[],"floor_centi":0,"stress":330000000,"warning":false,"collapse":false,"expiry":"cancel"}
 {"kind":"stress","id":"warning_plus_1","open_micro":825001,"supports":[[1,399]],"floor_centi":0,"stress":330000001,"warning":true,"collapse":false,"expiry":"cancel"}
@@ -1168,8 +1168,8 @@
 {"kind":"stress","id":"collapse_exact","open_micro":892500,"supports":[],"floor_centi":0,"stress":357000000,"warning":true,"collapse":false,"expiry":"cancel"}
 {"kind":"stress","id":"collapse_plus_1","open_micro":892501,"supports":[[1,399]],"floor_centi":0,"stress":357000001,"warning":true,"collapse":true,"expiry":"collapse"}
 {"kind":"stress","id":"four_point_zero","open_micro":1000000,"supports":[],"floor_centi":0,"stress":400000000,"warning":true,"collapse":true,"expiry":"collapse"}
-{"kind":"stress","id":"wall_and_floor","open_micro":900000,"supports":[[500,20000]],"floor_centi":1,"stress":349000000,"warning":true,"collapse":false,"expiry":"cancel"}
-{"kind":"stress","id":"two_supports","open_micro":900000,"supports":[[500,20000],[50,1000]],"floor_centi":1,"stress":348950000,"warning":true,"collapse":false,"expiry":"cancel"}
+{"kind":"stress","id":"wall_and_floor","open_micro":900000,"supports":[[80,1000000]],"floor_centi":60,"stress":220000000,"warning":false,"collapse":false,"expiry":"cancel"}
+{"kind":"stress","id":"two_supports","open_micro":900000,"supports":[[80,1000000],[20,1000000]],"floor_centi":60,"stress":200000000,"warning":false,"collapse":false,"expiry":"cancel"}
 {"kind":"frontier","id":"origin","opened":[],"newly_opened":[[0,0]],"covered":[[-2,0],[-1,-1],[-1,0],[-1,1],[0,-2],[0,-1],[0,1],[0,2],[1,-1],[1,0],[1,1],[2,0]]}
 {"kind":"frontier","id":"exclude_open","opened":[[1,0]],"newly_opened":[[0,0]],"covered":[[-2,0],[-1,-1],[-1,0],[-1,1],[0,-2],[0,-1],[0,1],[0,2],[1,-1],[1,1],[2,0]]}
 {"kind":"frontier","id":"order_ab","opened":[],"newly_opened":[[0,0],[10,0]],"covered":[[-2,0],[-1,-1],[-1,0],[-1,1],[0,-2],[0,-1],[0,1],[0,2],[1,-1],[1,0],[1,1],[2,0],[8,0],[9,-1],[9,0],[9,1],[10,-2],[10,-1],[10,1],[10,2],[11,-1],[11,0],[11,1],[12,0]]}

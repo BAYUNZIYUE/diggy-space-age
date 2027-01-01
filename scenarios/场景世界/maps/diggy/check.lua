@@ -21,6 +21,7 @@ local Generator = require("maps.diggy.generator")
 local Frontier = require("maps.diggy.frontier")
 local Resources = require("maps.diggy.resources")
 local Stress = require("maps.diggy.stress")
+local SupportRange = require("maps.diggy.support_range")
 local Caverns = require("maps.diggy.caverns")
 local Threats = require("maps.diggy.threats")
 local Lava = require("maps.diggy.lava")
@@ -34,6 +35,7 @@ local Panels = require("ui.panels")
 local Panel = require("ui.components.panel")
 local Topbar = require("ui.topbar")
 local UI = require("maps.diggy.ui")
+local Market = require("market")
 
 local stage = 0
 local run_before = 0
@@ -50,7 +52,9 @@ local function observe_move_in(event)
   local reset = storage.reset
   if not reset or reset.state ~= "running" or reset.phase ~= "move_in" or reset.preset_id ~= "diggy" then return end
   local map = Maps.by_id.diggy
-  assert(map.spawn.allowed(0.5, 0.5), "重置 move_in 期间 Diggy spawn.allowed(0.5,0.5) 不为 true")
+  local spawn_pos = game.forces.player.get_spawn_position(game.surfaces.nauvis)
+  assert(not map.spawn.allowed(0.5, 0.5), "中央支柱未把原出生格排除")
+  assert(map.spawn.allowed(spawn_pos.x, spawn_pos.y), "重置 move_in 出生点未避开中央支柱")
   local player = game.get_player(event.player_index)
   local character = player and player.character
   if character and character.valid and character.surface.name == "nauvis" then
@@ -66,7 +70,9 @@ if defines.events.on_player_teleported then Event.add(defines.events.on_player_t
 Event.add(defines.events.on_tick, function()
   local reset = storage.reset
   if not reset or reset.state ~= "running" or reset.phase ~= "move_in" or reset.preset_id ~= "diggy" then return end
-  assert(Maps.by_id.diggy.spawn.allowed(0.5, 0.5), "move_in tick 期间 Diggy spawn.allowed(0.5,0.5) 不为 true")
+  local spawn_pos = game.forces.player.get_spawn_position(game.surfaces.nauvis)
+  assert(not Maps.by_id.diggy.spawn.allowed(0.5, 0.5), "中央支柱未把原出生格排除")
+  assert(Maps.by_id.diggy.spawn.allowed(spawn_pos.x, spawn_pos.y), "move_in 出生点未避开中央支柱")
   move_in_seen = true
 end)
 
@@ -115,6 +121,185 @@ local function resource_at(surface, x, y)
   }[1]
 end
 
+local function wall_at(surface, x, y)
+  return surface.find_entities_filtered {
+    name = "stone-wall", position = { x = x, y = y }, radius = 0.2, limit = 1,
+  }[1]
+end
+
+local function market_wall_rows(entity)
+  local rows = {}
+  for _, row in ipairs(entity and entity.get_market_items() or {}) do
+    if row.offer and row.offer.item == Rules.SPAWN_MARKET_WALL.item then
+      rows[#rows + 1] = row
+    end
+  end
+  return rows
+end
+
+local function assert_spawn_market_wall(entity, label)
+  local spec = Rules.SPAWN_MARKET_WALL
+  local rows = market_wall_rows(entity)
+  assert(#rows == 1, label .. " 出生市场石墙项数量错误：" .. #rows)
+  local row = rows[1]
+  assert(row.offer.type == "give-item" and row.offer.count == spec.count, label .. " 石墙给货数量错误")
+  assert((row.offer.quality or "normal") == spec.quality, label .. " 石墙品质错误")
+  local paid = 0
+  for _, price in ipairs(row.price or {}) do
+    assert(price.name == "coin", label .. " 石墙报价货币错误")
+    paid = paid + price.count
+  end
+  assert(paid == spec.price, label .. " 石墙价格错误：" .. paid)
+  local state = storage.markets and storage.markets[entity.surface.name]
+  local found = false
+  for _, offer in ipairs(state and state.offers or {}) do
+    if offer.diggy_spawn_wall and offer.name == spec.item then
+      found = true
+      assert(offer.lot_count == spec.count and offer.lot_price == spec.price, label .. " 石墙货架状态参数错误")
+    end
+  end
+  assert(found, label .. " 货架状态缺少常驻石墙")
+  return row, state
+end
+
+local function check_spawn_market_wall(player)
+  local force = game.forces.player
+  local nauvis = game.surfaces.nauvis
+  local spec = Rules.SPAWN_MARKET_WALL
+  assert(spec.enabled == true and spec.item == "stone-wall" and spec.count == 1 and spec.price == 11,
+    "出生市场石墙规则默认参数错误")
+  local tech = force.technologies["stone-wall"]
+  assert(not (tech and tech.researched), "石墙科技不应在研究前已解锁")
+  local market = assert(storage.markets and storage.markets.nauvis and storage.markets.nauvis.entity,
+    "Nauvis 出生市场状态缺失")
+  assert(market.valid, "Nauvis 出生市场实体无效")
+  assert_spawn_market_wall(market, "开局")
+
+  -- 非出生市场：其它星球市场不得出现石墙。
+  for _, name in ipairs({ "vulcanus", "gleba", "fulgora", "aquilo" }) do
+    local entry = storage.markets and storage.markets[name]
+    local other = entry and entry.entity
+    if not other or not other.valid then
+      other = assert(Market.ensure_surface(game.surfaces[name], true), name .. " 市场缺失")
+    end
+    assert(#market_wall_rows(other) == 0, name .. " 非出生市场不应出现石墙项")
+  end
+
+  -- 周期刷新与手动刷新。
+  Market.refresh_all()
+  market = assert(storage.markets.nauvis.entity, "周期刷新后出生市场缺失")
+  assert_spawn_market_wall(market, "周期刷新")
+  local count = storage.run.refreshes and storage.run.refreshes.nauvis and storage.run.refreshes.nauvis.count or 0
+  assert(Market.configure(market, nauvis, nil, count + 1), "手动刷新 configure 未返回 true")
+  assert_spawn_market_wall(market, "手动刷新")
+
+  -- 切到其它星球再切回（走 ensure_surface / configure 路径）。
+  assert(Market.ensure_surface(game.surfaces.vulcanus, true), "切到 Vulcanus 失败")
+  local vmarket = assert(storage.markets.vulcanus.entity, "Vulcanus 市场缺失")
+  assert(#market_wall_rows(vmarket) == 0, "切到 Vulcanus 后出现石墙项")
+  assert(Market.ensure_surface(nauvis, true), "切回 Nauvis 失败")
+  market = assert(storage.markets.nauvis.entity, "切回后出生市场缺失")
+  assert_spawn_market_wall(market, "切回出生星球")
+
+  -- 市场被摧毁后重建（等价 reset_delay_ticks 到期后重新 ensure_surface）。
+  local old_market = market
+  old_market.destroy()
+  local safe_spawn = game.forces.player.get_spawn_position(nauvis)
+  game.forces.player.set_spawn_position({ x = 0.5, y = 0.5 }, nauvis)
+  local rebuilt = assert(Market.ensure_surface(nauvis, true), "市场重建失败")
+  game.forces.player.set_spawn_position(safe_spawn, nauvis)
+  assert(rebuilt.valid and math.abs(rebuilt.position.x - 0.5) < 0.01 and math.abs(rebuilt.position.y - 4.5) < 0.01,
+    "重建出生市场位置错误")
+  assert_spawn_market_wall(rebuilt, "市场重建")
+  market = rebuilt
+
+  -- 模拟玩家购买一单：验证货架索引指向常驻石墙、报价与消费记账。
+  local row = assert_spawn_market_wall(market, "购买前")
+  local board_index
+  for i, item in ipairs(market.get_market_items() or {}) do
+    if item.offer and item.offer.item == spec.item then board_index = i break end
+  end
+  local state = assert(storage.markets.nauvis)
+  assert(board_index and board_index > state.action_count, "石墙货架索引不在操作项之后")
+  local offer_index = board_index - state.action_count
+  local offer = state.offers[offer_index]
+  assert(offer and offer.diggy_spawn_wall, "石墙货架索引未对齐 state.offers")
+  local spent_before = (storage.run.spent and storage.run.spent[player.index] and storage.run.spent[player.index].market) or 0
+  assert(player.insert { name = "coin", count = spec.price } == spec.price, "购买测试金币注入失败")
+  assert(player.remove_item { name = "coin", count = spec.price } == spec.price, "购买测试模拟扣款失败")
+  local purchase = defines.events.on_market_item_purchased
+  script.get_event_handler(purchase) {
+    name = purchase, tick = game.tick, market = market, player_index = player.index,
+    offer_index = board_index, count = 1,
+  }
+  local spent_after = (storage.run.spent and storage.run.spent[player.index] and storage.run.spent[player.index].market) or 0
+  assert(spent_after == spent_before + spec.price, "石墙购买消费记账错误")
+  assert(row.offer.item == spec.item, "石墙货架给货物品错误")
+
+  -- 研究石墙科技后：disabled 排除随机轮换，12 次不同种子手动刷新仍恰好 1 行常驻项、无空耗位。
+  local wall_tech = assert(force.technologies["stone-wall"], "缺少石墙科技原型")
+  local saved_researched = wall_tech.researched
+  local recipe = force.recipes["stone-wall"]
+  local saved_recipe_enabled = recipe and recipe.enabled
+  wall_tech.researched = true
+  if recipe and not recipe.enabled then pcall(function() recipe.enabled = true end) end
+  for i = 1, 12 do
+    assert(Market.configure(market, nauvis, nil, 100 + i), "石墙科技手动刷新失败 #" .. i)
+    local rows = market_wall_rows(market)
+    assert(#rows == 1, "石墙科技刷新后石墙行数错误 #" .. i .. "：" .. #rows)
+    local wall_row = rows[1]
+    assert(wall_row.offer.count == spec.count and (wall_row.offer.quality or "normal") == spec.quality,
+      "石墙科技刷新后给货参数错误 #" .. i)
+    local paid = 0
+    for _, price in ipairs(wall_row.price or {}) do paid = paid + price.count end
+    assert(paid == spec.price, "石墙科技刷新后价格错误 #" .. i .. "：" .. paid)
+    local st = assert(storage.markets.nauvis)
+    local wall_offers = 0
+    for _, o in ipairs(st.offers or {}) do
+      if o.name == spec.item then
+        wall_offers = wall_offers + 1
+        assert(o.diggy_spawn_wall, "出现非恒常石墙轮换项 #" .. i)
+      end
+    end
+    assert(wall_offers == 1, "state.offers 石墙项数量错误 #" .. i .. "：" .. wall_offers)
+    assert(#(market.get_market_items() or {}) == st.action_count + #st.offers,
+      "货架行数与 offers 不一致（可能空耗轮换位）#" .. i)
+    assert(Market.item_unlocked(nauvis, "stone-wall") == false, "disabled 未排除 stone-wall 随机轮换")
+  end
+  wall_tech.researched = saved_researched
+  if recipe and saved_recipe_enabled ~= nil then recipe.enabled = saved_recipe_enabled end
+  Market.invalidate()
+  assert(Market.configure(market, nauvis, nil, 113), "恢复石墙科技后刷新失败")
+  assert_spawn_market_wall(market, "恢复石墙科技后")
+
+  -- 旧存档路径：货架与 state.offers 都缺少常驻项时，sync_actions 一次补回。
+  local old_state = assert(storage.markets.nauvis)
+  local pin_index
+  for i, o in ipairs(old_state.offers or {}) do
+    if o.diggy_spawn_wall then pin_index = i break end
+  end
+  assert(pin_index, "旧存档路径前缺少常驻项")
+  local old_board = market.get_market_items() or {}
+  local actions = old_state.action_count or 0
+  assert(#old_board == actions + #old_state.offers, "旧存档路径货架对齐失败")
+  local kept_rows = {}
+  for i = 1, actions do kept_rows[#kept_rows + 1] = old_board[i] end
+  for i, o in ipairs(old_state.offers) do
+    if i ~= pin_index then kept_rows[#kept_rows + 1] = old_board[actions + i] end
+  end
+  table.remove(old_state.offers, pin_index)
+  old_state.count = #old_state.offers
+  market.clear_market_items()
+  for _, board_row in ipairs(kept_rows) do market.add_market_item(board_row) end
+  assert(#market_wall_rows(market) == 0, "旧存档模拟后仍有石墙行")
+  assert(#(market.get_market_items()) == actions + #old_state.offers, "旧存档模拟货架未对齐")
+  Market.sync_actions()
+  assert_spawn_market_wall(market, "旧存档 sync_actions 补回")
+
+  logf(string.format("出生市场常驻石墙：开局/周期刷新/手动刷新/切星切回/市场重建/石墙科技12次刷新/旧存档补回均通过；每单 %d 个 %d 金，无需科技；购买记账通过",
+    spec.count, spec.price))
+end
+
 local function check_registry()
   assert(#Config.presets == 3 and Maps.ids[1] == "expanse" and Maps.ids[2] == "danger_ore" and Maps.ids[3] == "diggy",
     "Diggy 注册顺序错误")
@@ -123,6 +308,8 @@ local function check_registry()
   assert(map.reset_command == "diggy-reset" and map.spawn.radius == 12, "Diggy 重置/出生配置错误")
   assert(map.market.spawn_offset.x == 0 and map.market.spawn_offset.y == 4 and map.market.fixed_center, "Diggy 市场前置配置错误")
   assert(map.market.repairable and map.market.reset_delay_ticks == 300, "Diggy 市场重置规则错误")
+  assert(map.market.disabled and map.market.disabled["stone-wall"] == true,
+    "Diggy 市场未把 stone-wall 排除出随机轮换")
   assert(map.raid.enabled == false and map.features.victory_check == false and map.features.nuclear_safety, "Diggy features 错误")
   assert(map.economy.time_income and not map.economy.research_income and map.economy.kill_income, "Diggy 经济配置错误")
   assert(Maps.tests.diggy_check == "maps.diggy.check", "diggy_check 未注册")
@@ -187,32 +374,115 @@ local function check_stress_math()
   assert(Stress.spread_condition(w, spread_boundary), "扩散边界等号应满足判定")
   assert(not Stress.spread_condition(w, spread_boundary - 1), "扩散边界下一较冷刻度应不满足判定")
 
-  local quality_cases = { [0] = 5, [1] = 6, [2] = 7, [3] = 8, [5] = 10 }
-  for level, expected in pairs(quality_cases) do
+  -- 新支撑表：石墙与四类电线杆/门按品质 0..4（Factorio 实际 level 0/1/2/3/5）取值。
+  local stone_cases = { [0] = 7, [1] = 8, [2] = 9, [3] = 11, [4] = 13, [5] = 13 }
+  for level, expected in pairs(stone_cases) do
     assert(Stress.quality_radius(level) == expected, "石墙品质范围错误 level=" .. level)
+    assert(Stress.quality_radius(level, "stone-wall") == expected, "石墙品质范围错误 level=" .. level)
   end
-  assert(Stress.quality_radius(0) == 5 and Stress.quality_radius(1) == 6 and Stress.quality_radius(2) == 7
-    and Stress.quality_radius(3) == 8 and Stress.quality_radius(5) == 10, "品质 R5/6/7/8/10 错误")
-  assert(C.SUPPORT["stone-wall"] == 500 and C.SUPPORT.gate == 200 and C.SUPPORT.market == 900
-    and C.SUPPORT["nuclear-reactor"] == 400, "工程支撑强度表错误")
-  assert(C.NATURAL["big-rock"] == 200 and C.NATURAL["huge-rock"] == 250, "普通/大型岩石支撑强度错误")
-  assert(C.TREE_STRENGTH == 50 and C.TREE_CAP_PER_TILE == 200 and C.FLOORS["stone-brick"] == 3
-    and C.FLOORS.concrete == 4 and C.FLOORS["refined-concrete"] == 6, "树/地坪支撑常量错误")
+  local support_table = {
+    { name = "stone-wall", radii = { 7, 8, 9, 11, 13 }, strengths = { 80, 95, 110, 140, 180 } },
+    { name = "small-electric-pole", radii = { 4, 5, 6, 7, 8 }, strengths = { 80, 85, 90, 100, 110 } },
+    { name = "medium-electric-pole", radii = { 5, 6, 7, 8, 9 }, strengths = { 80, 90, 100, 115, 130 } },
+    { name = "big-electric-pole", radii = { 6, 7, 8, 10, 11 }, strengths = { 80, 100, 120, 150, 180 } },
+    { name = "substation", radii = { 5, 6, 7, 8, 10 }, strengths = { 80, 90, 100, 115, 140 } },
+    { name = "gate", radii = { 4, 5, 6, 7, 8 }, strengths = { 80, 85, 90, 95, 100 } },
+  }
+  for _, row in ipairs(support_table) do
+    local spec = assert(C.SUPPORT[row.name], "缺少支撑表：" .. row.name)
+    for i = 1, 5 do
+      assert(spec.radii[i] == row.radii[i] and spec.strengths[i] == row.strengths[i],
+        "支撑表错误：" .. row.name .. " #" .. i)
+    end
+  end
+  assert(C.SUPPORT.market.radii[1] == 5 and C.SUPPORT.market.strengths[1] == 150, "市场支撑应为 S150/R5")
+  assert(C.SUPPORT["nuclear-reactor"].radii[1] == 5 and C.SUPPORT["nuclear-reactor"].strengths[1] == 100,
+    "核反应堆支撑应为 S100/R5")
+  assert(C.NATURAL["big-rock"] == 40 and C.NATURAL["big-sand-rock"] == 40 and C.NATURAL["big-volcanic-rock"] == 40
+    and C.NATURAL["big-fulgora-rock"] == 40 and C.NATURAL.fulgurite == 40 and C.NATURAL["fulgurite-small"] == 40
+    and C.NATURAL["lithium-iceberg-big"] == 40 and C.NATURAL["iron-stromatolite"] == 40
+    and C.NATURAL["copper-stromatolite"] == 40 and C.NATURAL["vulcanus-chimney"] == 40
+    and C.NATURAL["fulgoran-ruin-vault"] == 40 and C.NATURAL["fulgora-sunk-ruin-big"] == 40,
+    "big 类自然岩石支撑强度错误")
+  assert(C.NATURAL["huge-rock"] == 60 and C.NATURAL["huge-volcanic-rock"] == 60 and C.NATURAL["lithium-iceberg-huge"] == 60,
+    "huge 类自然岩石支撑强度错误")
+  assert(C.NATURAL_RADIUS == 4 and C.TREE_STRENGTH == 20 and C.TREE_CAP_PER_TILE == 60 and C.TREE_RADIUS == 4,
+    "自然岩石/树支撑常量错误")
+  assert(C.EXEMPT_SURFACES.gleba == true and not C.EXEMPT_SURFACES.nauvis and not C.EXEMPT_SURFACES.vulcanus
+    and not C.EXEMPT_SURFACES.fulgora and not C.EXEMPT_SURFACES.aquilo, "句芒免应力开关错误")
+  assert(C.FLOORS["stone-brick"] == 60 and C.FLOORS["stone-path"] == 60 and C.FLOORS.concrete == 80
+    and C.FLOORS["refined-concrete"] == 120, "地坪支撑常量错误")
+
+  local function fake_entity(name, level)
+    return { valid = true, name = name, quality = { level = level or 0 } }
+  end
+  local levels = { 0, 1, 2, 3, 5 }
+  for _, row in ipairs(support_table) do
+    for i, level in ipairs(levels) do
+      local spec = assert(Stress.support_for(fake_entity(row.name, level)), "support_for 缺少：" .. row.name)
+      assert(spec.radius == row.radii[i] and spec.strength_centi == row.strengths[i],
+        "support_for 品质支撑错误：" .. row.name .. " level=" .. level)
+    end
+  end
+  local market_spec = assert(Stress.support_for(fake_entity("market", 5)))
+  assert(market_spec.radius == 5 and market_spec.strength_centi == 150, "市场 support_for 错误")
+  local reactor_spec = assert(Stress.support_for(fake_entity("nuclear-reactor", 5)))
+  assert(reactor_spec.radius == 5 and reactor_spec.strength_centi == 100, "核反应堆 support_for 错误")
+  local big_spec = assert(Stress.support_for(fake_entity("big-rock")))
+  assert(big_spec.radius == 4 and big_spec.strength_centi == 40, "big 岩石 support_for 错误")
+  local huge_spec = assert(Stress.support_for(fake_entity("huge-rock")))
+  assert(huge_spec.radius == 4 and huge_spec.strength_centi == 60, "huge 岩石 support_for 错误")
+  assert(Stress.support_for(fake_entity("vulcanus-chimney-faded")).strength_centi == 40
+    and Stress.support_for(fake_entity("fulgora-sunk-ruin-anything")).strength_centi == 40,
+    "自然岩石通配前缀支撑错误")
+  local tree_spec = assert(Stress.support_for(fake_entity("yumako-tree")))
+  assert(tree_spec.strength_centi == 20 and tree_spec.radius == 4 and tree_spec.tree, "树 support_for 错误")
+  assert(Stress.support_for(fake_entity("iron-ore")) == nil, "非支撑实体不应返回 support_for")
 
   local boundary = C.COLLAPSE_CENTI * C.MICRO
   local near = C.NEAR_CENTI * C.MICRO
   assert(Stress.level(near) == 0 and Stress.level(near + 1) == 1, "S>3.30 严格阈值错误")
   assert(Stress.level(boundary) == 1 and Stress.level(boundary + 1) == 2, "S>3.57 严格阈值错误")
   assert(Stress.score(1000000, 0, 0) == 400000000, "满载/空支撑应力不等于 4.0")
-  assert(Stress.score(0, 0, 3) == -3000000, "地坪百分数扣减错误")
+  assert(Stress.score(1000000, 0, 60) == 340000000, "地坪百分数扣减错误")
+  assert(Stress.score(0, 0, 60) == 0 and Stress.score(1000000, 500 * C.MICRO, 60) == 0, "应力下限应钳制为 0")
+  assert(Stress.score(1000000, 80 * C.MICRO, 0) == 320000000, "硬圆支撑全额扣减错误")
+
+  -- 精确整数硬圆判定：1×1 中心 (sx+0.5,sy+0.5) 与 2×2 中心 (sx+1,sy+1) 通用。
+  assert(Stress.support_hits_cell({ x = 7, y = 0, radius = 7, strength_centi = 4 }, 0, 0),
+    "1×1 实体 R7 边界内应命中")
+  assert(not Stress.support_hits_cell({ x = 8, y = 0, radius = 7, strength_centi = 4 }, 0, 0),
+    "1×1 实体 R7 边界外应未命中")
+  assert(Stress.support_hits_cell({ px = 7.75, py = 0.75, radius = 7, strength_centi = 4 }, 0, 0),
+    "dx2=14,dy2=0 应恰在 R7 圆上命中")
+  assert(not Stress.support_hits_cell({ px = 7.75, py = 1.25, radius = 7, strength_centi = 4 }, 0, 0),
+    "dx2=14,dy2=1 应越出 R7 圆")
+  assert(Stress.support_hits_cell({ px = 3.75, py = 4.75, radius = 5, strength_centi = 3 }, 0, 0),
+    "6-8-10 应恰在 R5 圆上命中")
+  assert(not Stress.support_hits_cell({ px = 3.75, py = 5.25, radius = 5, strength_centi = 3 }, 0, 0),
+    "6-9-10 应越出 R5 圆")
+  assert(Stress.support_hits_cell({ px = 1, py = 1, radius = 5, strength_centi = 3 }, 0, 0),
+    "2×2 变电站中心 (sx+1,sy+1) 应命中同格单元")
+
+  -- 多个支撑直接相加；未命中的支撑不贡献。
+  local stack_score, stack_terms = Stress.compute_geometry({
+    open = {},
+    supports = {
+      { x = 0, y = 0, strength_centi = 80, radius = 7 },
+      { x = 1, y = 1, strength_centi = 80, radius = 5 },
+      { x = 5, y = 5, strength_centi = 40, radius = 4 },
+    },
+  }, 0, 0)
+  assert(stack_score == 0 and stack_terms.support_centi == 160
+    and stack_terms.support_micro == 160 * C.MICRO, "支撑硬圆叠加/未命中处理错误")
 
   -- 非对称开放区、支撑与地坪一起做四向旋转与镜像，分数与分项必须完全一致。
   local base = {
     open = {},
     supports = {
-      { x = -3, y = -1, strength_centi = 500, radius = 5 },
-      { x = 2, y = 3, strength_centi = 400, radius = 4 },
-      { x = -1, y = 4, strength_centi = 50, radius = 4 },
+      { x = -3, y = -1, strength_centi = 80, radius = 7 },
+      { x = 2, y = 3, strength_centi = 80, radius = 5 },
+      { x = -1, y = 4, strength_centi = 20, radius = 4 },
     },
     floors = { ["0,0"] = 4, ["1,0"] = 3, ["0,1"] = 6, ["1,1"] = 3 },
     floor_tiles = { { x = 0, y = 0, centi = 4 }, { x = 1, y = 0, centi = 3 }, { x = 0, y = 1, centi = 6 }, { x = 1, y = 1, centi = 3 } },
@@ -251,9 +521,350 @@ local function check_stress_math()
     assert(score == base_score, "布局旋转/镜像 #" .. i .. " 分数不对称")
     assert(serpent.line(terms) == serpent.line(base_terms), "布局旋转/镜像 #" .. i .. " 分项不对称")
   end
-  logf("应力纯函数：57 点/W4=140、量化核对称、R5/6/7/8/10、3.30/3.57 严格边界与布局对称通过；"
+  logf("应力纯函数：57 点/W4=140、量化核对称、硬圆边界/叠加、新支撑表与品质 7/8/9/11/13、3.30/3.57 严格边界与布局对称通过；"
     .. "样本 baseline score=" .. base_score .. " open=" .. base_terms.open_micro
     .. " support=" .. base_terms.support_micro .. " floor=" .. base_terms.floor_centi)
+end
+
+local function set_floor_tile(state, surface, x, y)
+  Generator.ensure_generated_at(surface, x, y)
+  surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, x, y), position = { x = x, y = y } } }, true, false)
+end
+
+local function open_square_zone(state, surface, cx, cy, half, mark_opened)
+  local ss = state.surfaces[surface.name]
+  local tiles = {}
+  for y = cy - half, cy + half do
+    for x = cx - half, cx + half do
+      Generator.ensure_generated_at(surface, x, y)
+      tiles[#tiles + 1] = { name = Generator.floor_tile(state, surface.name, x, y), position = { x = x, y = y } }
+      if mark_opened then State.mark_opened(ss, x, y) end
+    end
+  end
+  surface.set_tiles(tiles, true, false)
+end
+
+local function build_walled_room(state, surface, cx, cy, n)
+  local a = math.floor(n / 2)
+  local ss = state.surfaces[surface.name]
+  local tiles = {}
+  for y = cy - a - 1, cy + a + 1 do
+    for x = cx - a - 1, cx + a + 1 do
+      Generator.ensure_generated_at(surface, x, y)
+      local inside = x >= cx - a and x <= cx + a and y >= cy - a and y <= cy + a
+      local ring = math.max(math.abs(x - cx), math.abs(y - cy)) == a + 1
+      if inside or ring then
+        tiles[#tiles + 1] = { name = Generator.floor_tile(state, surface.name, x, y), position = { x = x, y = y } }
+      end
+      if inside then State.mark_opened(ss, x, y) end
+    end
+  end
+  surface.set_tiles(tiles, true, false)
+  for y = cy - a - 1, cy + a + 1 do
+    for x = cx - a - 1, cx + a + 1 do
+      if math.max(math.abs(x - cx), math.abs(y - cy)) == a + 1 then
+        assert(surface.create_entity {
+          name = "stone-wall", position = { x = x + 0.5, y = y + 0.5 }, force = "neutral",
+        }, "标定石墙创建失败")
+      end
+    end
+  end
+end
+
+local function check_support_calibration(state)
+  local surface = game.surfaces.nauvis
+  local C = Rules.STRESS
+  local cases = {
+    { n = 7, cx = 560, expected = 0, level = 0 },
+    { n = 9, cx = 590, expected = 0, level = 0 },
+    { n = 11, cx = 620, expected = 0, level = 0 },
+    { n = 13, cx = 650, expected = 0, level = 0 },
+    { n = 15, cx = 680, expected = 399995200, level = 2 },
+  }
+  local parts = {}
+  for _, case in ipairs(cases) do
+    build_walled_room(state, surface, case.cx, 600, case.n)
+    local score = Stress.compute_cell(surface, case.cx - 1, 599)
+    assert(score == case.expected, string.format("%d×%d 房间中心应力 %d != %d", case.n, case.n, score, case.expected))
+    assert(Stress.level(score) == case.level, string.format("%d×%d 房间应力等级错误", case.n, case.n))
+    parts[#parts + 1] = string.format("%d×%d=%d(%.4f)", case.n, case.n, score, score / C.MICRO)
+  end
+  -- 无支撑 9×9 仍约 383 并塌方。
+  open_square_zone(state, surface, 710, 600, 4, true)
+  local bare_score = Stress.compute_cell(surface, 709, 599)
+  assert(bare_score == 382852800 and Stress.level(bare_score) == 2,
+    "无支撑 9×9 中心应力应约 383 且塌方：" .. bare_score)
+  parts[#parts + 1] = string.format("无支撑9×9=%d(%.4f)", bare_score, bare_score / C.MICRO)
+
+  -- 直走廊：2 格宽，双侧普通石墙；全走廊应力不得超过 3.20。
+  local base_x, base_y = 760, 590
+  local ss = state.surfaces.nauvis
+  for y = base_y, base_y + 8 do
+    for x = base_x, base_x + 1 do
+      Generator.ensure_generated_at(surface, x, y)
+      surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, x, y), position = { x = x, y = y } } }, true, false)
+      State.mark_opened(ss, x, y)
+    end
+    for _, x in ipairs({ base_x - 1, base_x + 2 }) do
+      set_floor_tile(state, surface, x, y)
+      assert(surface.create_entity { name = "stone-wall", position = { x = x + 0.5, y = y + 0.5 }, force = "neutral" },
+        "直走廊支撑创建失败")
+    end
+  end
+  local corridor_max = nil
+  for cy = base_y, base_y + 8, 2 do
+    local score = Stress.compute_cell(surface, base_x, cy)
+    corridor_max = corridor_max and math.max(corridor_max, score) or score
+  end
+  assert(corridor_max <= 3.20 * 100000000, "直走廊仍有 >3.20 单元：" .. corridor_max)
+  parts[#parts + 1] = string.format("直走廊max=%d(%.4f)", corridor_max, corridor_max / C.MICRO)
+  logf("普通石墙房间标定：" .. table.concat(parts, " "))
+end
+
+local function check_support_types(player)
+  local state = assert(State.active(false))
+  local surface = game.surfaces.nauvis
+  local C = Rules.STRESS
+
+  open_square_zone(state, surface, 800, 800, 8, true)
+  local wall = assert(surface.create_entity {
+    name = "stone-wall", position = { x = 800.5, y = 800.5 }, force = player.force,
+  }, "支撑测试石墙创建失败")
+  local small = assert(surface.create_entity {
+    name = "small-electric-pole", position = { x = 802.5, y = 800.5 }, force = player.force,
+  }, "小型电线杆创建失败")
+  local medium = assert(surface.create_entity {
+    name = "medium-electric-pole", position = { x = 800.5, y = 802.5 }, force = player.force,
+  }, "中型电线杆创建失败")
+  local big = assert(surface.create_entity {
+    name = "big-electric-pole", position = { x = 803.5, y = 801.5 }, force = player.force,
+  }, "大型电线杆创建失败")
+  local substation = assert(surface.create_entity {
+    name = "substation", position = { x = 802, y = 802 }, force = player.force,
+  }, "变电站创建失败")
+  local gate = assert(surface.create_entity {
+    name = "gate", position = { x = 798.5, y = 801.5 }, force = player.force,
+  }, "门创建失败")
+
+  local expectations = {
+    { entity = wall, radius = 7, strength = 80 },
+    { entity = small, radius = 4, strength = 80 },
+    { entity = medium, radius = 5, strength = 80 },
+    { entity = big, radius = 6, strength = 80 },
+    { entity = substation, radius = 5, strength = 80 },
+    { entity = gate, radius = 4, strength = 80 },
+  }
+  for _, row in ipairs(expectations) do
+    local spec = assert(Stress.support_for(row.entity), "实际实体 support_for 为空：" .. row.entity.name)
+    assert(spec.radius == row.radius and spec.strength_centi == row.strength,
+      "实际实体支撑规格错误：" .. row.entity.name)
+  end
+  local score, terms = Stress.compute_cell(surface, 800, 800)
+  assert(terms.support_centi == 480 and terms.support_micro == 480 * C.MICRO,
+    "六类支撑叠加错误：" .. tostring(terms.support_centi))
+  assert(score == math.max(0, 400 * terms.open_micro - 480 * C.MICRO), "叠加后应力公式错误")
+
+  -- 传说石墙 R13 可支撑 12 格外单元；普通石墙 R7 不可。
+  open_square_zone(state, surface, 820, 800, 5, true)
+  set_floor_tile(state, surface, 833, 801)
+  local normal_wall = assert(surface.create_entity {
+    name = "stone-wall", position = { x = 833.5, y = 801.5 }, force = player.force,
+  }, "远距普通石墙创建失败")
+  local _, normal_terms = Stress.compute_cell(surface, 820, 800)
+  assert(normal_terms.support_centi == 0, "普通石墙 R7 不应命中 12 格外单元")
+  normal_wall.destroy()
+  local legendary_wall = assert(surface.create_entity {
+    name = "stone-wall", position = { x = 833.5, y = 801.5 }, force = player.force, quality = "legendary",
+  }, "远距传说石墙创建失败")
+  local legendary_spec = assert(Stress.support_for(legendary_wall), "传说石墙 support_for 为空")
+  assert(legendary_spec.radius == 13 and legendary_spec.strength_centi == 180, "传说石墙应为 S180/R13")
+  local _, legendary_terms = Stress.compute_cell(surface, 820, 800)
+  assert(legendary_terms.support_centi == 180 and legendary_terms.support_micro == 180 * C.MICRO,
+    "传说石墙 R13 未命中 12 格外单元")
+  Stress.invalidate_entity(legendary_wall)
+  assert(state.jobs.stress_cells_index["nauvis:" .. State.tile_key(820, 800)] ~= nil,
+    "传说石墙几何变更未把 12 格外单元入队")
+  local legendary_pole = assert(surface.create_entity {
+    name = "small-electric-pole", position = { x = 818.5, y = 800.5 }, force = player.force, quality = "legendary",
+  }, "传说小型电线杆创建失败")
+  local pole_spec = assert(Stress.support_for(legendary_pole), "传说电线杆 support_for 为空")
+  assert(pole_spec.radius == 8 and pole_spec.strength_centi == 110, "传说小型电线杆应为 S110/R8")
+  legendary_pole.destroy()
+
+  -- 树：每棵 S=1，同格上限 3，半径 4。
+  open_square_zone(state, surface, 880, 800, 5, true)
+  local tree_names = Rules.THEMES.gleba.trees
+  local offsets = { { -0.25, -0.25 }, { 0.25, -0.25 }, { -0.25, 0.25 }, { 0.25, 0.25 } }
+  for i = 1, 4 do
+    assert(surface.create_entity {
+      name = tree_names[(i - 1) % #tree_names + 1],
+      position = { x = 881.5 + offsets[i][1], y = 801.5 + offsets[i][2] },
+      force = "neutral", raise_built = false, create_build_effect_smoke = false, spawn_decorations = false,
+    }, "同格树创建失败 #" .. i)
+  end
+  local _, tree_terms = Stress.compute_cell(surface, 880, 800)
+  assert(tree_terms.support_centi == 60, "同格树支撑未封顶 60 centi：" .. tostring(tree_terms.support_centi))
+  -- 蓝圈保证：普通石墙/核反应堆单独支撑即可把完全敞开单元压到 ≤3.20/3.00，不进入倒计时。
+  open_square_zone(state, surface, 900, 800, 5, true)
+  local guarantee_wall = assert(surface.create_entity {
+    name = "stone-wall", position = { x = 900.5, y = 800.5 }, force = player.force,
+  }, "普通石墙保证测试创建失败")
+  local wall_score = Stress.compute_cell(surface, 900, 800)
+  assert(wall_score == 319995200, "普通石墙单独支撑未压到 3.20：" .. wall_score)
+  Stress.recompute(surface, 900, 800)
+  assert(not Stress.get_collapse_job(state, "nauvis", 900, 800), "普通石墙单独支撑仍进入倒计时")
+  guarantee_wall.destroy()
+  local reactor = assert(surface.create_entity {
+    name = "nuclear-reactor", position = { x = 901.5, y = 801.5 }, force = player.force,
+  }, "核反应堆保证测试创建失败")
+  local reactor_score = Stress.compute_cell(surface, 900, 800)
+  assert(reactor_score == 299995200, "核反应堆单独支撑未压到 3.00：" .. reactor_score)
+  Stress.recompute(surface, 900, 800)
+  assert(not Stress.get_collapse_job(state, "nauvis", 900, 800), "核反应堆单独支撑仍进入倒计时")
+  reactor.destroy()
+  logf("支撑类型/品质/叠加：六类普通实体合计 480 centi、传说石墙 S180/R13 命中 12 格外、传说电线杆 S110/R8、同格 4 树封顶 60、普通墙/反应堆单独支撑 ≤3.20/3.00 通过")
+end
+
+local function check_gleba_rules(state, player)
+  local C = Rules.STRESS
+  local surface = game.surfaces.gleba
+  local ss = state.surfaces.gleba
+  assert(Stress.is_exempt("gleba") and not Stress.is_exempt("nauvis"), "句芒免应力开关未生效")
+
+  -- 句芒 15×15 大空房：无应力、无警示、无倒计时、不塌方。
+  open_square_zone(state, surface, 600, 600, 7, true)
+  local score, terms = Stress.compute_cell(surface, 599, 599)
+  assert(score == 0 and terms.exempt == true and terms.support_centi == 0,
+    "句芒 15×15 空房仍计算应力：" .. tostring(score))
+  Stress.recompute(surface, 599, 599)
+  assert(not Stress.get_collapse_job(state, "gleba", 599, 599), "句芒不应建立塌方倒计时")
+  assert(ss.stress.warnings[State.tile_key(599, 599)] == nil, "句芒不应显示应力/塌方提示")
+  local before_jobs = #state.jobs.stress_cells
+  Stress.invalidate(surface, 600, 600, C.MAX_SUPPORT_RADIUS)
+  assert(#state.jobs.stress_cells == before_jobs, "句芒不应把应力单元入队")
+  for _, job in ipairs(state.jobs.stress_cells) do
+    assert(job.surface_name ~= "gleba", "句芒存在残留应力任务")
+  end
+  assert(Stress.sparse_collapse(surface, 600, 600, 5) == 0, "句芒不应执行稀疏塌方")
+  assert(State.cover_count(ss, 600, 600) == 0, "句芒空房被塌方覆盖")
+
+  -- 句芒前沿密度：每格树 1..2，层叠石 50% 概率。
+  local sample_count, seam_tiles, tree1_tiles, tree2_tiles = 0, 0, 0, 0
+  local tree_set = {}
+  for _, name in ipairs(Rules.THEMES.gleba.trees) do tree_set[name] = true end
+  for dy = 0, 7 do
+    for dx = 0, 9 do
+      local x, y = 1000 + dx, 1000 + dy
+      assert(Frontier.make_wall(surface, x, y), "句芒密度采样墙创建失败：" .. x .. "," .. y)
+      local tree_count, seam_count = 0, 0
+      for _, cover in ipairs(ss.covers[State.tile_key(x, y)] or {}) do
+        if tree_set[cover.name] then tree_count = tree_count + 1 end
+        if cover.name == "iron-stromatolite" or cover.name == "copper-stromatolite" then seam_count = seam_count + 1 end
+      end
+      local expected_trees = 1 + math.floor(Hash.unit(state.seed, "gleba", x, y, "tree-count") * 2)
+      local expected_seam = Hash.unit(state.seed, "gleba", x, y, "stromatolite-present") < 0.5 and 1 or 0
+      assert(tree_count == expected_trees and tree_count >= 1 and tree_count <= 2,
+        "句芒树数量不是 1..2：" .. tree_count)
+      assert(seam_count == expected_seam and seam_count <= 1, "句芒层叠石概率流错误：" .. seam_count)
+      sample_count = sample_count + 1
+      seam_tiles = seam_tiles + seam_count
+      if tree_count == 1 then tree1_tiles = tree1_tiles + 1 else tree2_tiles = tree2_tiles + 1 end
+    end
+  end
+  assert(seam_tiles > 0 and seam_tiles < sample_count, "句芒层叠石样本未同时出现 0/1")
+  assert(tree1_tiles > 0 and tree2_tiles > 0, "句芒树数量样本未同时出现 1/2")
+  local seam_ratio = seam_tiles / sample_count
+  assert(seam_ratio >= 0.3 and seam_ratio <= 0.7, string.format("句芒层叠石比例偏离 50%%：%.2f", seam_ratio))
+  logf(string.format("句芒免应力 15×15 空房通过；前沿采样 %d 格：树 1=%d/2=%d，层叠石 %d 格(%.1f%%)",
+    sample_count, tree1_tiles, tree2_tiles, seam_tiles, seam_ratio * 100))
+end
+
+local function check_support_range_display(player)
+  local state = assert(State.active(false))
+  local surface = game.surfaces.nauvis
+  local C = Rules.STRESS
+  open_square_zone(state, surface, 860, 800, 4, true)
+  local wall = assert(surface.create_entity {
+    name = "stone-wall", position = { x = 860.5, y = 800.5 }, force = player.force,
+  }, "范围显示测试石墙创建失败")
+  local chest = assert(surface.create_entity {
+    name = "wooden-chest", position = { x = 861.5, y = 800.5 }, force = player.force,
+  }, "范围显示测试箱子创建失败")
+
+  local color = SupportRange.range_color()
+  local src = prototypes.utility_constants.lightning_attractor_protection_range_color
+  assert(src and math.abs(color.r - src.r) < 1e-6 and math.abs(color.g - src.g) < 1e-6
+    and math.abs(color.b - src.b) < 1e-6 and math.abs(color.a - src.a) < 1e-6,
+    "支撑范围颜色未取 lightning_attractor_protection_range_color")
+
+  local select_event = defines.events.on_selected_entity_changed
+  local cursor_event = defines.events.on_player_cursor_stack_changed
+  local function fire_select()
+    script.get_event_handler(select_event) {
+      name = select_event, tick = game.tick, player_index = player.index, last_entity = nil,
+    }
+  end
+  local function fire_cursor()
+    script.get_event_handler(cursor_event) {
+      name = cursor_event, tick = game.tick, player_index = player.index,
+    }
+  end
+
+  player.selected = wall
+  fire_select()
+  local selected = assert(SupportRange.get_selected(player), "选中支撑实体未绘制范围圈")
+  assert(selected.radius == 7 and selected.render and selected.render.valid, "选中石墙范围圈半径错误")
+  player.selected = chest
+  fire_select()
+  assert(SupportRange.get_selected(player) == nil, "选中非支撑实体仍保留范围圈")
+  local rock = assert(surface.create_entity {
+    name = "big-rock", position = { x = 861.5, y = 801.5 }, force = "neutral",
+  }, "自然岩石范围测试创建失败")
+  player.selected = rock
+  fire_select()
+  assert(SupportRange.get_selected(player) == nil, "自然岩石不应显示蓝圈")
+  player.selected = nil
+  fire_select()
+
+  local stack = player.cursor_stack
+  stack.set_stack({ name = "stone-wall", count = 1 })
+  fire_cursor()
+  local preview = assert(SupportRange.get_preview(player), "手持石墙未绘制预览圈")
+  assert(preview.radius == 7 and preview.render and preview.render.valid, "手持普通石墙预览半径错误")
+  stack.set_stack({ name = "stone-wall", count = 1, quality = "legendary" })
+  fire_cursor()
+  preview = assert(SupportRange.get_preview(player), "手持传说石墙预览圈丢失")
+  assert(preview.radius == 13, "手持传说石墙预览半径应为 13")
+  local item_radii = {
+    { "stone-wall", 7 }, { "small-electric-pole", 4 }, { "medium-electric-pole", 5 },
+    { "big-electric-pole", 6 }, { "substation", 5 }, { "gate", 4 },
+  }
+  for _, row in ipairs(item_radii) do
+    stack.set_stack({ name = row[1], count = 1 })
+    fire_cursor()
+    local entry = assert(SupportRange.get_preview(player), "手持支撑物品未绘制预览圈：" .. row[1])
+    assert(entry.radius == row[2], "手持物品预览半径错误：" .. row[1])
+  end
+  stack.set_stack({ name = "small-electric-pole", count = 1, quality = "legendary" })
+  fire_cursor()
+  assert(SupportRange.get_preview(player).radius == 8, "手持传说小型电线杆预览半径应为 8")
+  player.clear_cursor()
+  fire_cursor()
+  assert(SupportRange.get_preview(player) == nil, "清空光标后预览圈未销毁")
+
+  player.selected = wall
+  fire_select()
+  assert(SupportRange.active_count() >= 1, "范围显示未创建渲染对象")
+  SupportRange.clear()
+  assert(SupportRange.active_count() == 0, "SupportRange.clear 未销毁全部渲染对象")
+  local pillar = assert(wall_at(surface, 0.5, 0.5), "缺少中央支柱范围测试")
+  player.selected = pillar
+  fire_select()
+  local pillar_selected = assert(SupportRange.get_selected(player), "中央支柱未显示范围圈")
+  assert(pillar_selected.radius == 7, "中央普通石柱范围圈应为 R7")
+  player.selected = nil
+  fire_select()
+  logf("支撑范围蓝圈：选中支撑/非支撑清除、手持六类支撑及品质预览、清空与 clear 清理通过")
 end
 
 local function check_caves_and_markets()
@@ -263,7 +874,8 @@ local function check_caves_and_markets()
     local ss = state.surfaces[name]
     local radius = Rules.SPAWN_RADIUS[name]
     local spawn = game.forces.player.get_spawn_position(surface)
-    assert(spawn.x == 0.5 and spawn.y == 0.5, name .. " 出生点错误")
+    local expected_spawn = { x = 0.5, y = 1.5 }
+    assert(spawn.x == expected_spawn.x and spawn.y == expected_spawn.y, name .. " 出生点错误")
     assert(surface.daytime == 0.5 and surface.freeze_daytime and not surface.always_day, name .. " 地下 daytime 设置错误")
     assert(surface.map_gen_settings.default_enable_all_autoplace_controls == false, name .. " 原生 autoplace 未关闭")
     local controls = surface.map_gen_settings.autoplace_controls
@@ -275,6 +887,9 @@ local function check_caves_and_markets()
     assert(#markets == 1, name .. " 出生市场数量错误 " .. #markets)
     assert(math.abs(markets[1].position.x - 0.5) < 0.01 and math.abs(markets[1].position.y - 4.5) < 0.01,
       name .. " 市场位置错误")
+    if name == "nauvis" then
+      assert_spawn_market_wall(markets[1], "出生洞重建")
+    end
     for _, patch in ipairs(Rules.SPAWN_PATCHES[name]) do
       local found = surface.find_entities_filtered {
         name = patch.name,
@@ -282,6 +897,21 @@ local function check_caves_and_markets()
       }
       assert(#found > 0, name .. " 缺少出生保底矿 " .. patch.name)
       for _, ore in ipairs(found) do assert(ore.amount == Rules.SPAWN_PATCH_AMOUNT, name .. " 出生保底被 17% 缩放") end
+    end
+    for _, p in ipairs(Rules.SPAWN_PILLARS) do
+      local wall = assert(wall_at(surface, p[1] + 0.5, p[2] + 0.5),
+        name .. " 缺少出生支柱：" .. p[1] .. "," .. p[2])
+      assert(wall.quality and wall.quality.level == 0 and wall.force == game.forces.player,
+        name .. " 出生支柱不是玩家阵营普通石墙")
+    end
+    if Rules.SPAWN_PILLAR_LAYOUT == "A" then
+      for _, corner in ipairs({ { -9, -9 }, { -9, 9 }, { 9, -9 }, { 9, 9 } }) do
+        local x, y = corner[1], corner[2]
+        assert(not State.is_opened(ss, x, y), name .. " 四角被错误登记 opened：" .. x .. "," .. y)
+        assert(state.jobs.digs_index[name .. ":" .. State.tile_key(x, y)] == nil,
+          name .. " 四角出现首开 dig 任务")
+      end
+      assert(ss.stats.first_opens == 0, name .. " 凿角触发首开统计")
     end
   end
   assert(game.map_settings.enemy_expansion.enabled == false, "Diggy 原生敌人扩张未关闭")
@@ -294,9 +924,103 @@ local function check_caves_and_markets()
   assert(#nauvis.find_entities_filtered { name = "fish", position = { 0.5, water.y + 0.5 }, radius = 4 } >= 2, "出生水池缺鱼")
   local chest = assert(nauvis.find_entity("wooden-chest", { 2.5, 2.5 }), "出生木箱缺失")
   assert(chest.get_item_count("stone-wall") == 20 and chest.get_item_count("iron-gear-wheel") == 50, "出生木箱内容错误")
-  assert(Generator.spawn_allowed(0.5, 0.5), "安全出生点被规则拒绝")
+  assert(not Generator.spawn_allowed(0.5, 0.5), "中央支柱未进入落点避开逻辑")
+  local safe_spawn = game.forces.player.get_spawn_position(nauvis)
+  assert(Generator.spawn_allowed(safe_spawn.x, safe_spawn.y), "新出生点未通过落点避开逻辑")
+  assert(wall_at(nauvis, safe_spawn.x, safe_spawn.y) == nil, "新出生点与中央支柱冲突")
   assert(not Generator.spawn_allowed(0.5, water.y + 0.5) and not Generator.spawn_allowed(-6.5, -4.5), "水池/矿脉被当成安全落点")
-  logf("五张真实星球出生洞、半径 12/10、出生点、市场、daytime、Nauvis 保底矿/水/鱼/箱通过")
+  logf("五张真实星球出生洞、半径 12/10、出生点、市场、daytime、Nauvis 保底矿/水/鱼/箱/出生支柱矩阵通过")
+end
+
+local function spawn_cells_stress(state, surface_name, radius)
+  local surface = game.surfaces[surface_name]
+  local ss = state.surfaces[surface_name]
+  local C = Rules.STRESS
+  local max_score, max_cell, warnings, hot = nil, nil, {}, {}
+  local count = 0
+  for cy = -radius - 2, radius + 2, 2 do
+    for cx = -radius - 2, radius + 2, 2 do
+      local any_open = false
+      for dy = 0, 1 do
+        for dx = 0, 1 do
+          local x, y = cx + dx, cy + dy
+          if State.is_opened(ss, x, y) then
+            local tile = surface.get_tile(x, y)
+            if tile.valid and tile.name ~= "out-of-map" then any_open = true end
+          end
+        end
+      end
+      if any_open then
+        count = count + 1
+        local score = Stress.compute_cell(surface, cx, cy)
+        if not max_score or score > max_score then
+          max_score, max_cell = score, { cx, cy }
+        end
+        if score > C.NEAR_CENTI * C.MICRO then
+          warnings[#warnings + 1] = { x = cx, y = cy, score = score }
+        end
+        if score > C.COLLAPSE_CENTI * C.MICRO then
+          hot[#hot + 1] = { x = cx, y = cy, score = score }
+        end
+      end
+    end
+  end
+  table.sort(warnings, function(a, b)
+    if a.score ~= b.score then return a.score > b.score end
+    if a.x ~= b.x then return a.x < b.x end
+    return a.y < b.y
+  end)
+  return { max = max_score or 0, cell = max_cell, warnings = warnings, hot = hot, count = count }
+end
+
+local function stress_number(value)
+  return string.format("%.4f", value / 100000000)
+end
+
+local function warnings_text(warnings)
+  if #warnings == 0 then return "无" end
+  local parts = {}
+  for _, item in ipairs(warnings) do
+    parts[#parts + 1] = string.format("(%d,%d)=%.4f", item.x, item.y, item.score / 100000000)
+  end
+  return table.concat(parts, " ")
+end
+
+local function check_spawn_pillar_stress(player)
+  local state = assert(State.active(false))
+  local surfaces = { "nauvis", "vulcanus", "fulgora", "aquilo" }
+
+  for _, name in ipairs(surfaces) do
+    local surface = game.surfaces[name]
+    for _, p in ipairs(Rules.SPAWN_PILLARS) do
+      local wall = assert(wall_at(surface, p[1] + 0.5, p[2] + 0.5),
+        name .. " 缺少出生支柱：" .. p[1] .. "," .. p[2])
+      assert(wall.quality and wall.quality.level == 0, name .. " 出生支柱不是普通品质")
+    end
+    local spawn = game.forces.player.get_spawn_position(surface)
+    assert(not (spawn.x == 0.5 and spawn.y == 0.5), name .. " 出生点仍在中央柱上")
+    assert(wall_at(surface, spawn.x, spawn.y) == nil, name .. " 出生点与中央柱冲突")
+    local positions = Reset.find_player_spawn_positions(surface, spawn, 2)
+    assert(#positions >= 2, name .. " 新玩家加入可用落点不足")
+    for _, pos in ipairs(positions) do
+      assert(wall_at(surface, pos.x, pos.y) == nil, name .. " 新玩家落点与中央柱冲突")
+    end
+    local result = spawn_cells_stress(state, name, Rules.SPAWN_RADIUS[name])
+    assert(#result.warnings == 0 and #result.hot == 0 and result.max <= 3.20 * 100000000,
+      string.format("%s 出生洞仍有 >3.20 单元：%s", name, stress_number(result.max)))
+    local hot_cell = assert(result.cell, name .. " 出生洞缺少测量单元")
+    Stress.recompute(surface, hot_cell[1], hot_cell[2])
+    assert(Stress.get_collapse_job(state, name, hot_cell[1], hot_cell[2]) == nil,
+      name .. " 出生洞出现塌方倒计时")
+    assert(state.surfaces[name].stress.warnings[State.tile_key(hot_cell[1], hot_cell[2])] == nil,
+      name .. " 出生洞仍有应力警示")
+    local cell = result.cell and("(" .. result.cell[1] .. "," .. result.cell[2] .. ")") or "无"
+    local cell = result.cell and ("(" .. result.cell[1] .. "," .. result.cell[2] .. ")") or "无"
+    logf(string.format("%s 出生洞布局 %s 实测：max=%s @%s，>3.30=%d，>3.57=%d（测量输出，非断言）",
+      name, Rules.SPAWN_PILLAR_LAYOUT, stress_number(result.max), cell,
+      #result.warnings, #result.hot))
+  end
+  logf("出生支柱列表存在性/普通品质/落点避让通过；四星出生洞均 ≤3.20、无警示/倒计时断言通过")
 end
 
 local function check_alien_ore_scale(state)
@@ -477,7 +1201,19 @@ local function check_first_open_and_frontier()
   local gs = state.surfaces.gleba
   assert(Frontier.make_wall(gleba, 22, 22), "无法创建 Gleba 多覆盖物")
   local count = State.cover_count(gs, 22, 22)
-  assert(count >= 3 and count <= 5, "Gleba 应有 2～4 棵树加层叠石")
+  assert(count >= 1 and count <= 3, "Gleba 应有 1～2 棵树加可选层叠石")
+  local tree_set = {}
+  for _, name in ipairs(Rules.THEMES.gleba.trees) do tree_set[name] = true end
+  local tree_count, seam_count = 0, 0
+  for _, cover in ipairs(gs.covers[State.tile_key(22, 22)] or {}) do
+    if tree_set[cover.name] then tree_count = tree_count + 1 end
+    if cover.name == "iron-stromatolite" or cover.name == "copper-stromatolite" then seam_count = seam_count + 1 end
+  end
+  local expected_trees = 1 + math.floor(Hash.unit(state.seed, "gleba", 22, 22, "tree-count") * 2)
+  local expected_seam = Hash.unit(state.seed, "gleba", 22, 22, "stromatolite-present") < 0.5 and 1 or 0
+  assert(tree_count == expected_trees and tree_count >= 1 and tree_count <= 2,
+    "Gleba 每格树数量应为 1～2")
+  assert(seam_count == expected_seam and seam_count <= 1, "Gleba 层叠石 50% 流错误")
   local before = gs.stats.first_opens
   for _ = 1, count - 1 do assert(Frontier.dig_tile(gleba, 22, 22, "test") == "cover", "多覆盖物被一次挖穿") end
   assert(not State.is_opened(gs, 22, 22) and gs.stats.first_opens == before, "多覆盖物提前首开")
@@ -514,26 +1250,80 @@ local function check_event_paths(player)
   Frontier.flush()
   assert(State.is_opened(ss, 208, 200), "伤害死亡事件未接入 dig_tile")
 
-  assert(Frontier.make_wall(surface, 212, 200), "机器人兜底测试墙创建失败")
-  covers = ss.covers[State.tile_key(212, 200)]
+  local rx, ry, rplan
+  for x = 42, 220 do
+    for y = -24, 24 do
+      local plan = Resources.ordinary_plan(state, "nauvis", x, y, "nauvis")
+      if plan and not State.is_opened(ss, x, y) and State.cover_count(ss, x, y) == 0 then
+        rx, ry, rplan = x, y, plan
+        break
+      end
+    end
+    if rplan then break end
+  end
+  assert(rplan, "找不到机器人首开测试矿脉坐标")
+  assert(Frontier.make_wall(surface, rx, ry), "机器人首开测试墙创建失败")
+  covers = ss.covers[State.tile_key(rx, ry)]
   rock = covers[1].entity
   local robot = assert(surface.create_entity { name = "construction-robot", position = { 0.5, 0.5 }, force = player.force })
   local cleared = false
-  local before = ss.stats.robot_restores
+  local opens_before = ss.stats.first_opens
+  local resources_before = ss.stats.resources_created
+  local restores_before = ss.stats.robot_restores
   local event_name = defines.events.on_robot_mined_entity
   script.get_event_handler(event_name) {
     name = event_name, tick = game.tick, robot = robot, entity = rock,
     buffer = { clear = function() cleared = true end },
   }
+  rock.destroy() -- 模拟引擎在 on_robot_mined_entity 返回后移除来源实体。
+  Frontier.flush()
+  assert(not cleared, "机器人挖掘不应清空 buffer 或产出")
+  assert(ss.stats.robot_restores == restores_before, "机器人挖掘不应走覆盖物还原统计")
+  assert(State.cover_count(ss, rx, ry) == 0 and State.is_opened(ss, rx, ry), "机器人挖掘未走正常首开")
+  assert(ss.stats.first_opens == opens_before + 1 and ss.stats.resources_created == resources_before + 1,
+    "机器人挖掘未结算首开/资源显影")
+  local ore = assert(resource_at(surface, rx, ry), "机器人挖掘未显影矿脉")
+  assert(ore.name == rplan.name and ore.amount == rplan.amount, "机器人挖掘显影矿脉与计划不一致")
   robot.destroy()
-  assert(cleared and not rock.valid and ss.stats.robot_restores == before + 1, "机器人产出未清空或覆盖物未恢复")
-  assert(State.cover_count(ss, 212, 200) == 1 and not State.is_opened(ss, 212, 200), "机器人绕过首开")
-  rock = ss.covers[State.tile_key(212, 200)][1].entity
+
+  -- 拆除规划器标记不再被取消，机器人可正常接单。
+  assert(Frontier.make_wall(surface, 216, 200), "拆除标记测试墙创建失败")
+  rock = ss.covers[State.tile_key(216, 200)][1].entity
   rock.order_deconstruction(player.force)
   local mark_event = defines.events.on_marked_for_deconstruction
   script.get_event_handler(mark_event) { name = mark_event, tick = game.tick, player_index = player.index, entity = rock }
-  assert(not rock.to_be_deconstructed(player.force), "前沿覆盖物未取消机器人拆除标记")
-  logf("玩家手挖、伤害死亡、机器人清产出/恢复覆盖/取消拆除标记且不首开通过")
+  assert(rock.to_be_deconstructed(player.force), "前沿覆盖物拆除标记不应被取消")
+  rock.cancel_deconstruction(player.force)
+
+  -- Gleba 一格多件覆盖物：机器人逐件挖掘，最后一件才首开。
+  local gleba = game.surfaces.gleba
+  local gs = state.surfaces.gleba
+  assert(Frontier.make_wall(gleba, 30, 30), "Gleba 机器人测试墙创建失败")
+  local gkey = State.tile_key(30, 30)
+  local gcount = State.cover_count(gs, 30, 30)
+  assert(gcount >= 1, "Gleba 机器人测试覆盖为空")
+  local gleba_opens = gs.stats.first_opens
+  local gleba_robot = assert(gleba.create_entity { name = "construction-robot", position = { 0.5, 0.5 }, force = player.force })
+  for i = 1, gcount do
+    local entity = assert(gs.covers[gkey] and gs.covers[gkey][1].entity, "Gleba 覆盖记录缺失")
+    local buffer_cleared = false
+    script.get_event_handler(event_name) {
+      name = event_name, tick = game.tick, robot = gleba_robot, entity = entity,
+      buffer = { clear = function() buffer_cleared = true end },
+    }
+    entity.destroy()
+    assert(not buffer_cleared, "Gleba 机器人挖掘不应清空产出")
+    if i < gcount then
+      assert(State.cover_count(gs, 30, 30) == gcount - i and not State.is_opened(gs, 30, 30)
+        and gs.stats.first_opens == gleba_opens, "Gleba 机器人逐件挖掘提前首开")
+    else
+      Frontier.flush()
+      assert(State.cover_count(gs, 30, 30) == 0 and State.is_opened(gs, 30, 30)
+        and gs.stats.first_opens == gleba_opens + 1, "Gleba 机器人最后一件未首开")
+    end
+  end
+  gleba_robot.destroy()
+  logf("玩家手挖、伤害死亡、机器人正常首开/显影/保留产出、Gleba 逐件与保留拆除标记通过")
 end
 
 local function check_script_destroy_and_restore()
@@ -673,7 +1463,7 @@ local function check_stress_actual(player)
   local surface = game.surfaces.nauvis
   local ss = state.surfaces.nauvis
 
-  -- A：充分开放热区，倒计时内补四根普通石墙，到期应重算并取消。
+  -- A：充分开放热区，倒计时内补 12 根普通石墙，到期应重算并取消。
   local ax, ay = 300, 300
   open_bare_zone(state, surface, ax, ay, 5)
   local score_a = Stress.compute_cell(surface, ax, ay)
@@ -689,8 +1479,15 @@ local function check_stress_actual(player)
 
   local rescue_walls = {}
   local built_event = defines.events.on_built_entity
-  for _, p in ipairs({ { ax, ay }, { ax + 1, ay }, { ax, ay + 1 }, { ax + 1, ay + 1 },
-      { ax - 1, ay }, { ax + 2, ay + 1 } }) do
+  local rescue_positions = {}
+  for y = ay - 1, ay + 2 do
+    for x = ax - 1, ax + 2 do
+      if x == ax - 1 or x == ax + 2 or y == ay - 1 or y == ay + 2 then
+        rescue_positions[#rescue_positions + 1] = { x, y }
+      end
+    end
+  end
+  for _, p in ipairs(rescue_positions) do
     local wall = assert(surface.create_entity {
       name = "stone-wall", position = { x = p[1] + 0.5, y = p[2] + 0.5 }, force = player.force,
     }, "无法创建救援石墙")
@@ -701,9 +1498,9 @@ local function check_stress_actual(player)
   end
   local score_a_after = Stress.compute_cell(surface, ax, ay)
   assert(score_a_after <= Rules.STRESS.COLLAPSE_CENTI * Rules.STRESS.MICRO,
-    "四石墙未把 A 降回阈值内：" .. score_a_after)
+    "12 根普通石墙未把 A 降回阈值内：" .. score_a_after)
 
-  -- B：保持热区，验证资源保留/重挖、支撑/大型 SA 敌人不埋、热反应堆降温。
+  -- B：保持热区，验证资源保留/重挖、大型 SA 敌人与飞行机器人不埋。
   local bx, by = 340, 300
   open_bare_zone(state, surface, bx, by, 5)
   local score_b = Stress.compute_cell(surface, bx, by)
@@ -714,13 +1511,6 @@ local function check_stress_actual(player)
   local chest = assert(surface.create_entity {
     name = "wooden-chest", position = { x = bx + 0.5, y = by + 0.5 }, force = "neutral",
   }, "无法创建塌方测试箱")
-  local support_wall = assert(surface.create_entity {
-    name = "stone-wall", position = { x = bx + 1.5, y = by + 0.5 }, force = player.force,
-  }, "无法创建塌方支撑石墙")
-  local reactor = assert(surface.create_entity {
-    name = "nuclear-reactor", position = { x = bx + 1.5, y = by + 1.5 }, force = player.force,
-  }, "无法创建塌方热反应堆")
-  reactor.temperature = 1000
   local enemy = assert(surface.create_entity {
     name = "small-stomper-pentapod", position = { x = bx - 2.5, y = by + 0.5 }, force = "enemy",
   }, "无法创建大型 SA 敌人")
@@ -728,6 +1518,15 @@ local function check_stress_actual(player)
     pcall(function() enemy.commandable.set_command { type = defines.command.stop } end)
   end
   local enemy_pos = { x = enemy.position.x, y = enemy.position.y }
+  local construction_robot = assert(surface.create_entity {
+    name = "construction-robot", position = { x = bx + 0.5, y = by + 1.5 }, force = player.force,
+  }, "无法创建塌方建设机器人")
+  local logistic_robot = assert(surface.create_entity {
+    name = "logistic-robot", position = { x = bx + 0.5, y = by + 0.5 }, force = player.force,
+  }, "无法创建塌方物流机器人")
+  local combat_robot = assert(surface.create_entity {
+    name = "defender", position = { x = bx + 1.5, y = by + 1.5 }, force = "neutral",
+  }, "无法创建塌方战斗机器人")
   Stress.recompute(surface, bx, by)
   local job_b = assert(Stress.get_collapse_job(state, "nauvis", bx, by), "热区 B 未建立倒计时")
 
@@ -741,7 +1540,13 @@ local function check_stress_actual(player)
   return {
     surface = surface, sx = ax, sy = ay, tx = bx, ty = by,
     rescue_walls = rescue_walls, resource = resource, chest = chest,
-    support_wall = support_wall, reactor = reactor, enemy = enemy,
+    enemy = enemy,
+    construction_robot = construction_robot, logistic_robot = logistic_robot, combat_robot = combat_robot,
+    robots = {
+      { entity = construction_robot, pos = { x = bx + 0.5, y = by + 1.5 } },
+      { entity = logistic_robot, pos = { x = bx + 0.5, y = by + 0.5 } },
+      { entity = combat_robot, pos = { x = bx + 1.5, y = by + 1.5 } },
+    },
     enemy_x = bx - 3, enemy_y = by,
     enemy_pos = enemy_pos,
     deadline = game.tick + Rules.STRESS.DELAY_TICKS,
@@ -769,13 +1574,14 @@ local function check_stress_results(probe)
   assert(probe.resource.valid and probe.resource.amount == 12345, "塌方未保留资源或改了储量")
   assert(State.cover_count(ss, probe.tx, probe.ty) > 0, "资源格未被塌方覆盖")
   assert(State.cover_count(ss, probe.tx - 2, probe.ty) > 0, "16 倍扩散未回填相邻热区格")
-  assert(probe.support_wall.valid and State.cover_count(ss, probe.tx + 1, probe.ty) == 0, "支撑石墙被埋或摧毁")
-  assert(probe.reactor.valid and probe.reactor.temperature <= 900, "热反应堆未被核安全降温")
-  assert(State.cover_count(ss, probe.tx + 1, probe.ty + 1) == 0, "反应堆格被回填")
   assert(probe.enemy.valid and State.cover_count(ss, probe.enemy_x, probe.enemy_y) == 0, "大型 SA 敌人被埋杀")
   assert(probe.enemy.position.x == probe.enemy_pos.x and probe.enemy.position.y == probe.enemy_pos.y,
     "测试大型 SA 敌人发生移动，用例不确定")
   assert(not probe.chest.valid, "普通建筑未被塌方摧毁")
+  assert(probe.construction_robot.valid and probe.logistic_robot.valid and probe.combat_robot.valid,
+    "塌方误杀飞行机器人")
+  assert(State.cover_count(ss, probe.tx, probe.ty + 1) > 0,
+    "机器人所在空地板格未被塌方回填")
 
   local opens, resources = ss.stats.first_opens, ss.stats.resources_created
   local redig = Frontier.dig_tile(surface, probe.tx, probe.ty, "test")
@@ -786,7 +1592,7 @@ local function check_stress_results(probe)
   assert(ss.stats.first_opens == opens and ss.stats.resources_created == resources,
     "塌方后重挖重复记首开/发矿")
   assert(State.is_opened(ss, probe.tx, probe.ty), "塌方重挖丢失 opened")
-  logf("应力实测：150 tick 到期重算取消、16 倍扩散回填、资源保留/重挖不重复、支撑与大型 SA 敌人不埋、热反应堆 cool 通过")
+  logf("应力实测：150 tick 到期重算取消、16 倍扩散回填、资源保留/重挖不重复、大型 SA 敌人与飞行机器人不埋通过（普通石墙/反应堆单独支撑安全性在支撑类型测试核对）")
 end
 
 local function check_caverns_and_threats(player)
@@ -952,7 +1758,29 @@ local function check_caverns_and_threats(player)
   end
   assert(nauvis_seen["small-worm-turret"] and nauvis_seen["medium-worm-turret"]
     and nauvis_seen["big-worm-turret"], "Nauvis pack 未包含三档沙虫")
-  assert(Caverns.spawner_for("vulcanus", 80, 80, 100) == nil, "Vulcanus 房间不应生成普通虫巢")
+  assert(#Threats.enemy_pack(state, "nauvis", 80, 80, 1) > 0, "Nauvis 应保留普通虫")
+  assert(#Threats.enemy_pack(state, "gleba", 80, 80, 1) > 0, "Gleba 应保留五足虫")
+  local gleba_seen = {}
+  for tier = 1, 3 do
+    for i = 1, 24 do
+      for _, name in ipairs(Threats.enemy_pack(state, "gleba", 60 + i * 7, 80, tier)) do
+        gleba_seen[name] = true
+      end
+    end
+  end
+  assert(gleba_seen["small-wriggler-pentapod"] and gleba_seen["medium-strafer-pentapod"]
+    and gleba_seen["big-stomper-pentapod"], "Gleba pack 未包含三档五足虫")
+  for _, name in ipairs({ "vulcanus", "fulgora", "aquilo" }) do
+    assert(Threats.tier_for(name, 100, 80) == nil, name .. " tier_for 应为 nil")
+    for tier = 1, 3 do
+      assert(#Threats.enemy_pack(state, name, 80, 80, tier) == 0, name .. " 不应生成普通虫 tier=" .. tier)
+    end
+  end
+  for _, name in ipairs({ "vulcanus", "fulgora", "aquilo" }) do
+    assert(Caverns.spawner_for(name, 80, 80, 100) == nil, name .. " 房间不应生成普通虫巢")
+  end
+  assert(Caverns.spawner_for("nauvis", 80, 80, 100) ~= nil and Caverns.spawner_for("gleba", 80, 80, 100) ~= nil,
+    "Nauvis/Gleba 应保留房间虫巢")
   for _, name in ipairs({ "small-worm-turret", "medium-worm-turret", "big-worm-turret",
     "biter-spawner", "spitter-spawner", "gleba-spawner", "gleba-spawner-small" }) do
     assert(prototypes.entity[name], "威胁/房间原型不存在：" .. name)
@@ -969,6 +1797,15 @@ local function check_caverns_and_threats(player)
       and guard.name:find("worm%-turret") ~= nil, "沙虫守卫原型无效")
     local dx, dy = math.floor(guard.position.x) - 100, math.floor(guard.position.y) - 500
     assert(dx * dx + dy * dy <= 9, "沙虫守卫落在房间圆外")
+  end
+  for _, name in ipairs({ "fulgora", "aquilo" }) do
+    local bug_surface = game.surfaces[name]
+    open_bare_zone(state, bug_surface, 100, 500, 3)
+    local bug_room = Caverns.create_room(state, bug_surface, 100, 500, 3, "nest", false)
+    assert(#bug_room.guards == 0, name .. " 虫巢房不应生成 Nauvis 守卫")
+    assert(#bug_surface.find_entities_filtered {
+      area = { { 90, 490 }, { 110, 510 } }, force = "enemy",
+    } == 0, name .. " 房间不应生成任何敌人")
   end
 
   -- 宝库房：沙虫守卫全灭后 15 秒按真实应力稀疏塌方。
@@ -992,34 +1829,36 @@ local function check_caverns_and_threats(player)
   Stress.recompute(surface, 420, 300)
   assert(not Stress.get_collapse_job(state, "nauvis", 420, 300), "绿洲错误建立塌方倒计时")
 
-  -- Vulcanus 噪音：超阈值且有裸露岩面也不能回退生成 Nauvis 普通虫。
-  local vulcanus_surface = game.surfaces.vulcanus
-  local vss = state.surfaces.vulcanus
-  open_bare_zone(state, vulcanus_surface, 460, 300, 7)
-  local vulcanus_positions = {
+  -- Vulcanus/Fulgora/Aquilo 噪音：超阈值且有裸露岩面也不能回退生成普通虫。
+  local no_threat_positions = {
     { 456.5, 295.5 }, { 459.5, 295.5 }, { 462.5, 295.5 },
     { 456.5, 298.5 }, { 459.5, 298.5 }, { 462.5, 298.5 },
   }
-  for i, pos in ipairs(vulcanus_positions) do
-    assert(vulcanus_surface.create_entity {
-      name = "assembling-machine-3", position = { x = pos[1], y = pos[2] }, force = player.force,
-    }, "Vulcanus 噪音测试机器创建失败 #" .. i)
+  for _, name in ipairs({ "vulcanus", "fulgora", "aquilo" }) do
+    local no_threat_surface = game.surfaces[name]
+    local no_threat_state = state.surfaces[name]
+    open_bare_zone(state, no_threat_surface, 460, 300, 7)
+    for i, pos in ipairs(no_threat_positions) do
+      assert(no_threat_surface.create_entity {
+        name = "assembling-machine-3", position = { x = pos[1], y = pos[2] }, force = player.force,
+      }, name .. " 噪音测试机器创建失败 #" .. i)
+    end
+    assert(Frontier.make_wall(no_threat_surface, 467, 300, true), name .. " 噪音测试裸露岩面创建失败")
+    for tier = 1, 3 do
+      assert(#Threats.enemy_pack(state, name, 460, 300, tier) == 0,
+        name .. " enemy_pack 不得回退普通虫 tier=" .. tier)
+    end
+    state.noise.by_surface[name] = nil
+    local waves_before = no_threat_state.stats.noise_waves
+    state.noise.last_scan = game.tick - Rules.THREATS.NOISE_INTERVAL
+    Threats.process()
+    local noise_state = state.noise.by_surface[name]
+    assert(no_threat_state.stats.noise_waves == waves_before and (noise_state == nil or noise_state.waves == 0),
+      name .. " 噪音超阈值仍产生普通波次")
+    assert(#no_threat_surface.find_entities_filtered {
+      area = { { 440, 270 }, { 480, 320 } }, force = "enemy",
+    } == 0, name .. " 噪音生成了普通虫/沙虫")
   end
-  assert(Frontier.make_wall(vulcanus_surface, 467, 300, true), "Vulcanus 噪音测试裸露岩面创建失败")
-  for tier = 1, 3 do
-    assert(#Threats.enemy_pack(state, "vulcanus", 460, 300, tier) == 0,
-      "Vulcanus enemy_pack 不得回退 Nauvis 虫种 tier=" .. tier)
-  end
-  state.noise.by_surface.vulcanus = nil
-  local vulcanus_waves_before = vss.stats.noise_waves
-  state.noise.last_scan = game.tick - Rules.THREATS.NOISE_INTERVAL
-  Threats.process()
-  local vulcanus_noise = state.noise.by_surface.vulcanus
-  assert(vss.stats.noise_waves == vulcanus_waves_before and (vulcanus_noise == nil or vulcanus_noise.waves == 0),
-    "Vulcanus 噪音超阈值仍产生普通波次")
-  assert(#vulcanus_surface.find_entities_filtered {
-    area = { { 440, 270 }, { 480, 320 } }, force = "enemy",
-  } == 0, "Vulcanus 噪音生成了普通虫/沙虫")
 
   -- 噪音：同 48×48 区超阈值出兵，冷却 90 秒内不再出兵，增大噪音只增强波次。
   open_bare_zone(state, surface, 460, 300, 7)
@@ -1095,8 +1934,18 @@ local function check_caverns_and_threats(player)
     if rumble_plan then break end
   end
   assert(rumble_plan, "找不到挖掘刷怪概率命中坐标")
-  for x = 80, 120 do
-    assert(Threats.rumble_plan(state, "vulcanus", x, 0) == nil, "Vulcanus 不应返回普通挖掘刷怪计划")
+  for _, name in ipairs({ "vulcanus", "fulgora", "aquilo" }) do
+    for x = 80, 120 do
+      assert(Threats.rumble_plan(state, name, x, 0) == nil, name .. " 不应返回普通挖掘刷怪计划")
+    end
+    assert(Threats.rumble_plan(state, name, rumble_x, rumble_y) == nil, name .. " 同坐标不应有挖掘震动")
+    local no_threat_surface = game.surfaces[name]
+    local before_warn = state.surfaces[name].stats.rumble_warnings
+    Threats.on_first_open(state, no_threat_surface, rumble_x, rumble_y)
+    assert(state.surfaces[name].stats.rumble_warnings == before_warn,
+      name .. " 不应产生地面震动预警")
+    assert(state.jobs.rumbles_index[name .. ":" .. State.tile_key(rumble_x, rumble_y)] == nil,
+      name .. " 不应登记震动任务")
   end
   open_bare_zone(state, surface, rumble_x, rumble_y, 4)
   local before_rumbles = ss.stats.rumble_warnings
@@ -1590,8 +2439,14 @@ local function run_diggy_checks(player)
   assert(not assert(State.active(false)).prune_pending,
     "重建后市场清障失效覆盖清理未在首个 idle tick 执行")
   check_caves_and_markets()
+  check_spawn_market_wall(player)
+  check_spawn_pillar_stress(player)
   check_idempotent_load_and_resources()
   check_stress_math()
+  check_support_calibration(assert(State.active(false)))
+  check_support_types(player)
+  check_gleba_rules(assert(State.active(false)), player)
+  check_support_range_display(player)
   check_first_open_and_frontier()
   check_event_paths(player)
   check_script_destroy_and_restore()
@@ -1608,6 +2463,8 @@ local function check_spawn_landing(player)
   local pos = assert(player.character and player.character.position)
   local map = Maps.by_id.diggy
   assert(map.spawn.allowed(pos.x, pos.y), "重置后玩家落点不满足 spawn.allowed")
+  assert(not (pos.x == 0.5 and pos.y == 0.5), "重置后玩家落在中央支柱上")
+  assert(wall_at(game.surfaces.nauvis, pos.x, pos.y) == nil, "重置后玩家落点与中央支柱/障碍冲突")
   local tile = game.surfaces.nauvis.get_tile(math.floor(pos.x), math.floor(pos.y))
   assert(tile.name ~= "water", "重置后玩家落在水池")
   assert((pos.x - 0.5) ^ 2 + (pos.y - 4.5) ^ 2 > 4, "重置后玩家落在市场")
@@ -1637,6 +2494,7 @@ local function check_new_run()
   assert(state.surfaces.nauvis.stats.first_opens == 0 and not State.is_opened(state.surfaces.nauvis, probed_x, probed_y),
     "同图重开残留 opened/统计")
   assert(state.prune_pending, "同图重开未标记首个 idle tick 清理")
+  assert(next(state.support_range.players) == nil, "同图重开残留支撑范围渲染")
   check_caves_and_markets()
   Frontier.prune_invalid_covers(state) -- 正常运行时由首个 idle tick 执行一次清理。
   state.prune_pending = false
@@ -1653,7 +2511,10 @@ local function check_restored()
     assert(surface.freeze_daytime == initial_freeze[name], name .. " 离场未恢复 freeze_daytime")
     assert(#market_at(surface) == 1, name .. " 切回后市场缺失")
   end
-  logf("切回 Expanse：Diggy 地图参数/daytime 冻结/敌人扩张恢复，五星市场保留")
+  local expanse_market = storage.markets and storage.markets.nauvis and storage.markets.nauvis.entity
+  assert(expanse_market and expanse_market.valid, "切回 Expanse 后出生市场缺失")
+  assert(#market_wall_rows(expanse_market) == 0, "切图后 Expanse 出生市场多出石墙项")
+  logf("切回 Expanse：Diggy 地图参数/daytime 冻结/敌人扩张恢复，五星市场保留且无石墙常驻项")
 end
 
 Event.on_nth_tick(1, function()
@@ -1707,11 +2568,12 @@ Event.on_nth_tick(1, function()
       if stress_probe and stress_probe.enemy and stress_probe.enemy.valid then
         assert(stress_probe.enemy.teleport(stress_probe.enemy_pos), "无法把测试大型 SA 敌人固定在原格")
       end
-      check_victory_probe()
-      if stress_probe.reactor.valid and Stress.get_collapse_job(
-          assert(State.active(false)), "nauvis", stress_probe.tx, stress_probe.ty) then
-        stress_probe.reactor.temperature = 1000
+      if stress_probe and stress_probe.robots then
+        for _, item in ipairs(stress_probe.robots) do
+          if item.entity and item.entity.valid then item.entity.teleport(item.pos) end
+        end
       end
+      check_victory_probe()
       local state = assert(State.active(false))
       local e_done = e_probe and game.tick >= e_probe.room_due
         and Caverns.get_room_collapse_job(state, e_probe.room.id) == nil
@@ -1745,12 +2607,30 @@ Event.on_nth_tick(1, function()
         assert(move_in_seen, "同图重置 move_in 期间未观测到 spawn.allowed 回调")
         check_spawn_landing(game.players[1])
         check_new_run()
+        local player = game.players[1]
+        assert(player.character and player.character.valid, "死亡重生测试缺少角色")
+        assert(player.character.die(), "死亡重生模拟失败")
+        player.ticks_to_respawn = 0
+        stage_tick = game.tick
+        stage = "respawn_wait"
+      else
+        wait_or_fail()
+      end
+    elseif stage == "respawn_wait" then
+      local player = game.players[1]
+      if player.character and player.character.valid then
+        local pos = player.character.position
+        assert(not (pos.x == 0.5 and pos.y == 0.5), "死亡重生落在中央支柱上")
+        local expected_spawn = game.forces.player.get_spawn_position(game.surfaces.nauvis)
+        assert(pos.x == expected_spawn.x and pos.y == expected_spawn.y, "死亡重生未落在安全出生点")
+        assert(wall_at(game.surfaces.nauvis, pos.x, pos.y) == nil, "死亡重生落点与中央支柱/障碍冲突")
+        logf("死亡重生落点安全：x=" .. pos.x .. " y=" .. pos.y .. "（中央支柱未阻挡）")
         run_before = storage.run.id
         stage_tick = game.tick
         assert(Reset.begin("expanse"))
         stage = 3
       else
-        wait_or_fail()
+        if game.tick - stage_tick > 120 then error("死亡重生超时", 0) end
       end
     elseif stage == 3 then
       if Reset.get_state() == "idle" and storage.run.id > run_before then

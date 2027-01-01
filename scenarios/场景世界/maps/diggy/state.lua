@@ -3,6 +3,34 @@ local Rules = require("maps.diggy.rules")
 
 local State = {}
 
+-- 运行时只读/派生缓存：不写入 storage，读档/重建时自动重建。
+-- opened 按 chunk 缓存 32×32 布尔数组；covers 按 (x,y) 缓存覆盖数量。
+local opened_cache = {}
+local cover_cache = {}
+
+local function reset_runtime_caches()
+  opened_cache = {}
+  cover_cache = {}
+end
+
+local function opened_chunk_cache(surface_state)
+  local cache = opened_cache[surface_state]
+  if not cache then
+    cache = {}
+    opened_cache[surface_state] = cache
+  end
+  return cache
+end
+
+local function cover_rows_cache(surface_state)
+  local cache = cover_cache[surface_state]
+  if not cache then
+    cache = {}
+    cover_cache[surface_state] = cache
+  end
+  return cache
+end
+
 local function new_surface(name)
   return {
     name = name,
@@ -65,6 +93,7 @@ function State.new(run, seed)
     demolishers = { entries = {}, next_id = 0, last_awaken = {}, last_guidance = -1 },
     noise = { last_scan = 0, by_surface = {} },
     victory = { last = {}, achieved = false, ready = false, anomalies = 0, last_tick = -1 },
+    support_range = { players = {} },
     prune_pending = false,
     saved_settings = { surfaces = {} },
   }
@@ -75,7 +104,12 @@ function State.new(run, seed)
     state.victory.last[entry.pack] = 0
   end
   run.diggy = state
+  reset_runtime_caches()
   return state
+end
+
+function State.clear_runtime()
+  reset_runtime_caches()
 end
 
 function State.current()
@@ -113,10 +147,33 @@ end
 function State.is_opened(surface_state, x, y)
   if not surface_state then return false end
   local cx, cy = math.floor(x / Rules.CHUNK_SIZE), math.floor(y / Rules.CHUNK_SIZE)
-  local chunk = surface_state.opened[State.chunk_key(cx, cy)]
-  if not chunk then return false end
+  local cache = opened_chunk_cache(surface_state)
+  local row = cache[cx]
+  local chunk = row and row[cy]
+  if chunk == nil then
+    if not row then
+      row = {}
+      cache[cx] = row
+    end
+    local persistent = surface_state.opened[State.chunk_key(cx, cy)]
+    if persistent then
+      chunk = {}
+      for key, flag in pairs(persistent) do
+        if flag == true then
+          local lx, ly = key:match("^(%-?%d+),(%-?%d+)$")
+          if lx then
+            chunk[(tonumber(ly) or 0) * Rules.CHUNK_SIZE + (tonumber(lx) or 0) + 1] = true
+          end
+        end
+      end
+    else
+      chunk = false
+    end
+    row[cy] = chunk
+  end
+  if chunk == false then return false end
   local lx, ly = x - cx * Rules.CHUNK_SIZE, y - cy * Rules.CHUNK_SIZE
-  return chunk[State.tile_key(lx, ly)] == true
+  return chunk[ly * Rules.CHUNK_SIZE + lx + 1] == true
 end
 
 function State.mark_opened(surface_state, x, y)
@@ -129,11 +186,43 @@ function State.mark_opened(surface_state, x, y)
   end
   local lx, ly = x - cx * Rules.CHUNK_SIZE, y - cy * Rules.CHUNK_SIZE
   chunk[State.tile_key(lx, ly)] = true
+  local cache = opened_cache[surface_state]
+  local row = cache and cache[cx]
+  local cached = row and row[cy]
+  if cached == false then
+    cached = {}
+    row[cy] = cached
+  end
+  if cached then
+    cached[ly * Rules.CHUNK_SIZE + lx + 1] = true
+  end
+end
+
+function State.set_cover_count(surface_state, x, y, count)
+  if not surface_state then return end
+  local rows = cover_rows_cache(surface_state)
+  local row = rows[x]
+  if not row then
+    row = {}
+    rows[x] = row
+  end
+  row[y] = count or 0
 end
 
 function State.cover_count(surface_state, x, y)
-  local covers = surface_state and surface_state.covers[State.tile_key(x, y)]
-  return covers and #covers or 0
+  if not surface_state then return 0 end
+  local rows = cover_rows_cache(surface_state)
+  local row = rows[x]
+  local cached = row and row[y]
+  if cached ~= nil then return cached end
+  local covers = surface_state.covers[State.tile_key(x, y)]
+  local count = covers and #covers or 0
+  if not row then
+    row = {}
+    rows[x] = row
+  end
+  row[y] = count
+  return count
 end
 
 function State.rebind(state)
@@ -167,6 +256,8 @@ function State.rebind(state)
     if state.victory.last[entry.pack] == nil then state.victory.last[entry.pack] = 0 end
   end
   if type(state.prune_pending) ~= "boolean" then state.prune_pending = false end
+  if state.support_range == nil then state.support_range = { players = {} } end
+  if state.support_range.players == nil then state.support_range.players = {} end
   for _, room in ipairs(state.rooms) do
     if room.stable == nil then room.stable = room.kind == "oasis" end
   end

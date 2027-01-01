@@ -60,7 +60,13 @@ end
 
 function Generator.floor_tile(state, surface_name, x, y)
   local floors = Rules.THEMES[surface_name].floors
-  return floors[Hash.index(state.seed, surface_name, x, y, "floor", #floors)]
+  local count = #floors
+  if count <= 1 then return floors[1] end
+  -- 低频值噪声成片选地板变体（同一片区域同一色调），避免逐格随机导致棋盘格。
+  local value = Hash.noise2(state.seed, surface_name, x, y, Rules.FLOOR_PATCH_SCALE, "floor")
+  local index = math.floor(value * count) + 1
+  if index > count then index = count end
+  return floors[index]
 end
 
 local function clear_native_entities(surface, left_x, left_y)
@@ -177,6 +183,28 @@ function Generator.spawn_allowed(x, y)
   local chest = Rules.SPAWN_CHEST
   if math.abs(x - (chest.x + 0.5)) < 1 and math.abs(y - (chest.y + 0.5)) < 1 then return false end
   return true
+end
+
+--- 选择不与中央支柱/矿脉/市场/水池冲突的出生与重生位置。
+--- 先尝试原点；若中央支柱占用 (0,0)，优先挪到相邻空格（本实现为 (0.5,1.5)）。
+function Generator.find_safe_spawn(surface, name)
+  local candidates = { { 0.5, 0.5 } }
+  for radius = 1, 4 do
+    candidates[#candidates + 1] = { 0.5, 0.5 + radius }
+    candidates[#candidates + 1] = { 0.5 + radius, 0.5 }
+    candidates[#candidates + 1] = { 0.5, 0.5 - radius }
+    candidates[#candidates + 1] = { 0.5 - radius, 0.5 }
+  end
+  for _, point in ipairs(candidates) do
+    local x, y = point[1], point[2]
+    local allowed = name ~= "nauvis" or Generator.spawn_allowed(x, y)
+    if allowed and surface.can_place_entity {
+      name = "character", position = { x = x, y = y }, force = game.forces.player,
+    } then
+      return { x = x, y = y }
+    end
+  end
+  return { x = 0.5, y = 0.5 }
 end
 
 local function on_chunk_generated(event)

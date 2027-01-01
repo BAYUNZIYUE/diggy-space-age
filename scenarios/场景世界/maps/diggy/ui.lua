@@ -117,9 +117,9 @@ function UI.draw_map(body, width, text_width, block)
       .. "地下没有日照；每颗星各有一处无限矿，出生洞保留保底资源与市场。",
     T.color.header_online, false, "sf_map_diggy_planets")
   block(body, width, text_width, "item/stone-wall", "支撑、9×9 应力与塌方",
-    "石墙、门、市场、核反应堆与特定自然岩柱支撑洞穴，石砖与混凝土地坪辅助。\n"
-      .. "普通石墙范围 5，品质依次扩大到 5/6/7/8/10。\n"
-      .. "应力超过 3.30 警示、超过 3.57 进入 2.5 秒塌方倒计时；\n"
+    "石墙、四种电线杆、门、市场、核反应堆与自然岩柱提供圆形硬支撑，石砖与混凝土地坪辅助。\n"
+      .. "普通石墙范围 7、强度 0.04，品质依次扩大到范围 7/8/9/11/13、强度 0.04～0.10。\n"
+      .. "应力超过 3.30 警示、超过 3.57 进入 2.5 秒塌方倒计时；句芒星无需支撑。\n"
       .. "补上支撑可取消倒计时，否则扩散回填并掩埋普通建筑与敌人。",
     T.color.header_built, false, "sf_map_diggy_support")
   block(body, width, text_width, "fluid/lava", "Vulcanus：熔岩与撼地虫",
@@ -136,9 +136,9 @@ function UI.draw_map(body, width, text_width, block)
     T.color.header_coins, false, "sf_map_diggy_victory")
   block(body, width, text_width, "item/coin", "洞穴威胁与经济",
     "宝箱、蛇形洞、守卫房、绿洲、挖掘刷怪与机器噪音会增加扩张风险；\n"
+      .. "Nauvis 为普通虫、Gleba 为五足虫；Fulgora/Aquilo 无普通虫，仅环境威胁。\n"
       .. "效率模块降噪、速度模块增噪，噪音过高会从裸露岩面引来攻击。\n"
-      .. "继承场景世界时间工资、统一市场与击杀奖励；出生市场被毁 5 秒后重置。\n"
-      .. "打开顶栏 Diggy 进度按钮查看七类科技包快照与采样状态。",
+      .. "继承场景世界时间工资、统一市场与击杀奖励；出生市场被毁 5 秒后重置。",
     T.color.header_walk, false, "sf_map_diggy_economy")
 end
 

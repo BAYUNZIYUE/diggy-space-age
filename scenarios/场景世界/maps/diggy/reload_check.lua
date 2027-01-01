@@ -499,6 +499,21 @@ local function verify_before_main_tick()
     local current = snapshot_state(state)
     local equal, err = deep_equal(expected, current)
     assert(equal, "重载后语义快照不一致：" .. tostring(err))
+    local market_entry = storage.markets and storage.markets.nauvis
+    local market = market_entry and market_entry.entity
+    assert(market and market.valid, "重载后出生市场缺失")
+    local wall_rows = 0
+    for _, row in ipairs(market.get_market_items() or {}) do
+      if row.offer and row.offer.item == Rules.SPAWN_MARKET_WALL.item then
+        wall_rows = wall_rows + 1
+        assert(row.offer.type == "give-item" and row.offer.count == Rules.SPAWN_MARKET_WALL.count,
+          "重载后出生市场石墙数量错误")
+        local paid = 0
+        for _, price in ipairs(row.price or {}) do paid = paid + price.count end
+        assert(paid == Rules.SPAWN_MARKET_WALL.price, "重载后出生市场石墙价格错误")
+      end
+    end
+    assert(wall_rows == 1, "重载后出生市场石墙项缺失或重复：" .. wall_rows)
     local covers, guards, pools, homes = verify_entities(state)
     logf(string.format("load-snapshot ok opened_nauvis=%d covers=%d rooms=%d guards=%d lava_pools=%d homes=%d",
       current.surfaces.nauvis.opened_count, covers, #state.rooms, guards, pools, homes))

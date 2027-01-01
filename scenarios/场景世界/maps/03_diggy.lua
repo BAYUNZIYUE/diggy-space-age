@@ -1,6 +1,7 @@
 -- 地图 3：Diggy 地心掘进。静态入口不包含局内状态。
 local Main = require("maps.diggy.main")
 local UI = require("maps.diggy.ui")
+local Rules = require("maps.diggy.rules")
 
 return {
   id = "diggy",
@@ -29,12 +30,20 @@ return {
     afk_penalty = true,
     panel = true,
   },
-  market = {
-    spawn_offset = { x = 0, y = 4 },
-    fixed_center = true,
-    repairable = true,
-    reset_delay_ticks = 5 * 60,
-  },
+  market = (function()
+    local cfg = {
+      spawn_offset = { x = 0, y = 4 },
+      fixed_center = true,
+      repairable = true,
+      reset_delay_ticks = 5 * 60,
+    }
+    -- 常驻石墙开启时，同时把 stone-wall 从随机轮换池排除，避免重复行或空耗轮换位。
+    local wall = Rules.SPAWN_MARKET_WALL
+    if wall and wall.enabled then
+      cfg.disabled = { [wall.item or "stone-wall"] = true }
+    end
+    return cfg
+  end)(),
   -- 保留框架公共突袭接口：需要时把 enabled 改为 true；本图事件不依赖 raid 永久关闭。
   raid = { enabled = false },
   features = { nuclear_safety = true, victory_check = false },

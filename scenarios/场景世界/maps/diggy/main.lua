@@ -11,6 +11,9 @@ local Threats = require("maps.diggy.threats")
 local Lava = require("maps.diggy.lava")
 local Demolishers = require("maps.diggy.demolishers")
 local Victory = require("maps.diggy.victory")
+local SupportRange = require("maps.diggy.support_range")
+local Market = require("market")
+local MarketPin = require("maps.diggy.market_pin")
 local Reload = require("maps.diggy.reload_check")
 
 Frontier.add_first_open_hook(Caverns.on_first_open)
@@ -21,6 +24,7 @@ Frontier.add_first_open_hook(Demolishers.on_first_open)
 local Main = {}
 
 function Main.rebuild(r)
+  SupportRange.clear()
   local nauvis = assert(game.surfaces.nauvis, "Diggy：找不到 Nauvis")
   local seed = nauvis.map_gen_settings.seed or game.default_map_gen_settings.seed or 1
   local state = State.new(storage.run, seed)
@@ -43,7 +47,13 @@ function Main.rebuild(r)
     Generator.build_spawn_terrain(surface, name)
     Frontier.build_spawn_frontier(surface, name)
     Resources.populate_spawn(surface, name)
-    force.set_spawn_position(spawn, surface)
+    local point = Generator.find_safe_spawn(surface, name)
+    -- 先用原点放置市场（原点南侧 4 格），再把出生/重生点移到中央柱旁的安全格；
+    -- 框架随后 ensure_surface 会复用已存在的市场，不会把市场挪到安全点下方。
+    force.set_spawn_position({ x = 0.5, y = 0.5 }, surface)
+    Market.ensure_surface(surface, true)
+    if name == "nauvis" then spawn = point end
+    force.set_spawn_position(point, surface)
   end
 
   r.spawn = { x = spawn.x, y = spawn.y }
@@ -62,6 +72,7 @@ function Main.leave()
   if state.saved_settings and state.saved_settings.enemy_expansion_enabled ~= nil then
     game.map_settings.enemy_expansion.enabled = state.saved_settings.enemy_expansion_enabled
   end
+  SupportRange.clear()
   Stress.leave(state)
   Caverns.leave(state)
   Lava.leave(state)

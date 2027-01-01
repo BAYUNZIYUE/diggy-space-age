@@ -2,6 +2,7 @@
 local Rules = require("maps.diggy.rules")
 local Hash = require("maps.diggy.hash")
 local State = require("maps.diggy.state")
+local Generator = require("maps.diggy.generator")
 
 local Resources = {}
 
@@ -165,11 +166,35 @@ function Resources.populate_spawn(surface, name)
     end
   end
 
+  local function prepare_pillar_tile(x, y)
+    local ss = state.surfaces[name]
+    Generator.ensure_generated_at(surface, x, y)
+    local key = State.tile_key(x, y)
+    local covers = ss.covers[key]
+    if covers then
+      for _, cover in ipairs(covers) do
+        if cover.unit then ss.cover_units[tostring(cover.unit)] = nil end
+        if cover.entity and cover.entity.valid then cover.entity.destroy() end
+      end
+      ss.covers[key] = nil
+      State.set_cover_count(ss, x, y, 0)
+    end
+    -- 只清覆盖并铺柱下地板，不登记 opened：不扩大出生洞，
+    -- 也不影响 opened/首开统计、dig 事件、任务队列或开放度。
+    if not State.is_opened(ss, x, y) then
+      surface.set_tiles({ { name = Generator.floor_tile(state, name, x, y), position = { x = x, y = y } } }, true, false)
+    end
+  end
   for _, p in ipairs(Rules.SPAWN_PILLARS) do
-    surface.create_entity {
+    -- 五颗星球都生成同一套 3×3 普通石墙矩阵；Gleba 免应力，外观一致，
+    -- 四角同样只清覆盖、不登记 opened。
+    prepare_pillar_tile(p[1], p[2])
+    local spec = {
       name = "stone-wall", position = { x = p[1] + 0.5, y = p[2] + 0.5 },
       force = "player", raise_built = false, create_build_effect_smoke = false,
     }
+    if p.quality then spec.quality = p.quality end
+    assert(surface.create_entity(spec), "出生支柱创建失败：" .. name .. " " .. p[1] .. "," .. p[2])
   end
 
   if name ~= "nauvis" then return end

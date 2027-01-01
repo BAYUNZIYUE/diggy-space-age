@@ -21,15 +21,11 @@ local PACKS = {
     { "medium-wriggler-pentapod", "medium-strafer-pentapod", "small-stomper-pentapod" },
     { "big-wriggler-pentapod", "big-strafer-pentapod", "big-stomper-pentapod" },
   },
-  fulgora = {
-    { "small-biter", "small-spitter" }, { "medium-biter", "medium-spitter" }, { "big-biter", "big-spitter" },
-  },
-  aquilo = {
-    { "small-biter", "small-spitter", "small-worm-turret" },
-    { "medium-biter", "medium-spitter", "medium-worm-turret" },
-    { "big-biter", "big-spitter", "big-worm-turret" },
-  },
+  -- Fulgora / Aquilo 原版没有原生虫族，不复用 Nauvis 虫；普通威胁留空。
 }
+
+-- 不产生普通挖掘刷怪/噪音波的星球：Vulcanus 走熔岩与撼地虫，Fulgora/Aquilo 仅环境威胁。
+local NO_NORMAL_THREATS = { vulcanus = true, fulgora = true, aquilo = true }
 
 local function evolution_factor(surface_name)
   local surface = game.surfaces[surface_name]
@@ -37,7 +33,7 @@ local function evolution_factor(surface_name)
 end
 
 function Threats.tier_for(surface_name, x, y)
-  if surface_name == "vulcanus" then return nil end
+  if NO_NORMAL_THREATS[surface_name] then return nil end
   local progress = depth(x, y) / 300 + evolution_factor(surface_name)
   if progress >= 1.25 then return 3 end
   if progress >= 0.55 then return 2 end
@@ -45,7 +41,7 @@ function Threats.tier_for(surface_name, x, y)
 end
 
 function Threats.enemy_pack(state, surface_name, x, y, tier)
-  -- 未配置普通噪声虫种包的星球（Vulcanus）返回空，绝不回退成 Nauvis 虫。
+  -- 未配置普通虫种包的星球（Vulcanus/Fulgora/Aquilo）返回空，绝不回退成 Nauvis 虫。
   local sets = PACKS[surface_name]
   if not sets or #sets == 0 then return {} end
   tier = math.max(1, math.min(#sets, tier or Threats.tier_for(surface_name, x, y) or 1))
@@ -59,7 +55,7 @@ function Threats.enemy_pack(state, surface_name, x, y, tier)
 end
 
 function Threats.rumble_plan(state, surface_name, x, y)
-  if surface_name == "vulcanus" or depth(x, y) < T.RUMBLE_MIN_DEPTH then return nil end
+  if NO_NORMAL_THREATS[surface_name] or depth(x, y) < T.RUMBLE_MIN_DEPTH then return nil end
   if Hash.unit(state.seed, surface_name, x, y, "rumble-chance") >= T.RUMBLE_CHANCE then return nil end
   local tier = Threats.tier_for(surface_name, x, y)
   return { tier = tier, names = Threats.enemy_pack(state, surface_name, x, y, tier) }
@@ -214,8 +210,8 @@ function Threats.scan_surface(surface, state)
   if not state or not surface or not surface.valid then return 0 end
   local ss = state.surfaces[surface.name]
   if not ss then return 0 end
-  -- Vulcanus 不吃普通机器噪音波次；该星威胁由熔岩与撼地虫承担。
-  if surface.name == "vulcanus" then return 0 end
+  -- Vulcanus/Fulgora/Aquilo 不吃普通机器噪音波次；前两者仅环境威胁，Vulcanus 由熔岩与撼地虫承担。
+  if NO_NORMAL_THREATS[surface.name] then return 0 end
   local names = {}
   for name in pairs(T.NOISE_MACHINE) do names[#names + 1] = name end
   local regions = {}

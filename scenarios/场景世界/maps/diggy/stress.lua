@@ -85,12 +85,38 @@ function Stress.mask_weight(radius, ox, oy)
   return mask and weight_at(mask, ox, oy) or 0
 end
 
-function Stress.quality_radius(level)
-  return math.min(C.MAX_RADIUS, 5 + (level or 0))
+-- Factorio 品质等级实际为 0/1/2/3/5（普通/精良/稀有/史诗/传说），
+-- 规则表按 0..4 编号，这里统一映射到 0..4（4 与 5 均视为传说）。
+function Stress.quality_rank(level)
+  level = tonumber(level) or 0
+  if level >= 4 then return 4 end
+  if level <= 0 then return 0 end
+  return math.floor(level)
+end
+
+local function support_spec(name, level)
+  local spec = C.SUPPORT[name]
+  if not spec then return nil end
+  local index = 1
+  if #spec.radii > 1 then index = Stress.quality_rank(level) + 1 end
+  if index > #spec.radii then index = #spec.radii end
+  return spec.strengths[index], spec.radii[index]
+end
+
+function Stress.quality_radius(level, name)
+  local _, radius = support_spec(name or "stone-wall", level)
+  return radius or C.NATURAL_RADIUS
+end
+
+function Stress.quality_strength(level, name)
+  local strength = support_spec(name or "stone-wall", level)
+  return strength or 0
 end
 
 function Stress.score(open_micro, support_micro, floor_centi)
-  return C.LOAD_CENTI * open_micro - support_micro - (floor_centi or 0) * C.MICRO
+  -- 应力下限为 0：支撑与地板叠加超出开放度负荷的部分不再记为负值。
+  local raw = C.LOAD_CENTI * open_micro - support_micro - (floor_centi or 0) * C.MICRO
+  return raw > 0 and raw or 0
 end
 
 function Stress.level(score)
@@ -99,16 +125,36 @@ function Stress.level(score)
   return 0
 end
 
+function Stress.is_exempt(surface_name)
+  return C.EXEMPT_SURFACES[surface_name] == true
+end
+
+--- 避雷针式硬圆命中：单元中心 (cx+1, cy+1) 到实体中心 p 的距离 <= R。
+--- 位置先量化为半格整数：px2 = floor(p.x*2+0.5)，避免浮点边界歧义。
+function Stress.support_hits_cell(support, cell_x, cell_y)
+  local px = support.px or (support.x + 0.5)
+  local py = support.py or (support.y + 0.5)
+  local px2 = math.floor(px * 2 + 0.5)
+  local py2 = math.floor(py * 2 + 0.5)
+  local dx2 = px2 - 2 * (cell_x + 1)
+  local dy2 = py2 - 2 * (cell_y + 1)
+  local radius = support.radius or C.BASE_RADIUS
+  local limit = 2 * radius
+  return dx2 * dx2 + dy2 * dy2 <= limit * limit
+end
+
 --- 纯布局入口，供对称性、边界向量与后续 Lean 差分使用。
---- open/support 为数组；support={x,y,strength_centi,radius}；floors["x,y"]=centi。
+--- open/support 为数组；support={x,y,strength_centi,radius}（可选 px,py 为实体中心坐标）；
+--- 缺省按 1×1 实体中心 (x+0.5,y+0.5) 计算。floors["x,y"]=centi。
 function Stress.compute_geometry(layout, cell_x, cell_y)
-  local open_micro, support_micro = 0, 0
+  local open_micro, support_centi = 0, 0
   for _, p in ipairs(layout.open or {}) do
     open_micro = open_micro + Stress.kernel_micro(C.BASE_RADIUS, p.x - cell_x, p.y - cell_y)
   end
   for _, p in ipairs(layout.supports or {}) do
-    local micro = Stress.kernel_micro(p.radius or C.BASE_RADIUS, p.x - cell_x, p.y - cell_y)
-    support_micro = support_micro + p.strength_centi * micro
+    if Stress.support_hits_cell(p, cell_x, cell_y) then
+      support_centi = support_centi + (p.strength_centi or 0)
+    end
   end
   local floor_centi = layout.floor_centi or 0
   for _, p in ipairs(layout.floor_tiles or {}) do
@@ -116,9 +162,11 @@ function Stress.compute_geometry(layout, cell_x, cell_y)
       floor_centi = floor_centi + (layout.floors and layout.floors[State.tile_key(p.x, p.y)] or p.centi or 0)
     end
   end
+  local support_micro = support_centi * C.MICRO
   return Stress.score(open_micro, support_micro, floor_centi), {
     open_micro = open_micro,
     support_micro = support_micro,
+    support_centi = support_centi,
     floor_centi = floor_centi,
   }
 end
@@ -126,18 +174,26 @@ end
 local tree_names = { ["yumako-tree"] = true, jellystem = true, ["tree-plant"] = true }
 for _, name in ipairs(Rules.THEMES.gleba.trees) do tree_names[name] = true end
 
+local function natural_strength(name)
+  local strength = C.NATURAL[name]
+  if strength then return strength end
+  for prefix, value in pairs(C.NATURAL_PREFIXES or {}) do
+    if name:sub(1, #prefix) == prefix then return value end
+  end
+  return nil
+end
+
 local function support_for(entity)
   if not entity or not entity.valid then return nil end
   local name = entity.name
-  if tree_names[name] then return { strength_centi = C.TREE_STRENGTH, radius = C.BASE_RADIUS, tree = true } end
-  local natural = C.NATURAL[name]
-  if natural then return { strength_centi = natural, radius = C.BASE_RADIUS } end
-  local strength = C.SUPPORT[name]
-  if not strength then return nil end
-  local radius = C.BASE_RADIUS
-  if name == "stone-wall" then
-    radius = Stress.quality_radius(entity.quality and entity.quality.level or 0)
+  if tree_names[name] then
+    return { strength_centi = C.TREE_STRENGTH, radius = C.TREE_RADIUS, tree = true }
   end
+  local natural = natural_strength(name)
+  if natural then return { strength_centi = natural, radius = C.NATURAL_RADIUS } end
+  local level = entity.quality and entity.quality.level or 0
+  local strength, radius = support_spec(name, level)
+  if not strength then return nil end
   return { strength_centi = strength, radius = radius }
 end
 Stress.support_for = support_for
@@ -168,9 +224,13 @@ end
 function Stress.compute_cell(surface, cell_x, cell_y)
   local state = State.active(true)
   local ss = state and state.surfaces[surface.name]
-  if not ss or not cell_exists(ss, surface, cell_x, cell_y) then
-    return 0, { open_micro = 0, support_micro = 0, floor_centi = 0 }
+  local zero = { open_micro = 0, support_micro = 0, support_centi = 0, floor_centi = 0 }
+  if not ss then return 0, zero end
+  if Stress.is_exempt(surface.name) then
+    return 0, { open_micro = 0, support_micro = 0, support_centi = 0, floor_centi = 0, exempt = true }
   end
+  if not cell_exists(ss, surface, cell_x, cell_y) then return 0, zero end
+
   local open = {}
   for y = cell_y - C.BASE_RADIUS, cell_y + C.BASE_RADIUS + 1 do
     for x = cell_x - C.BASE_RADIUS, cell_x + C.BASE_RADIUS + 1 do
@@ -178,18 +238,19 @@ function Stress.compute_cell(surface, cell_x, cell_y)
     end
   end
 
+  local scan = C.MAX_SUPPORT_RADIUS
   local entities = surface.find_entities_filtered {
     area = {
-      { cell_x - C.MAX_RADIUS - 1, cell_y - C.MAX_RADIUS - 1 },
-      { cell_x + C.MAX_RADIUS + 2, cell_y + C.MAX_RADIUS + 2 },
+      { cell_x - scan - 1, cell_y - scan - 1 },
+      { cell_x + scan + 2, cell_y + scan + 2 },
     },
   }
   local supports, trees = {}, {}
   for _, entity in ipairs(entities) do
     local spec = support_for(entity)
     if spec then
-      local x, y = math.floor(entity.position.x), math.floor(entity.position.y)
       if spec.tree then
+        local x, y = math.floor(entity.position.x), math.floor(entity.position.y)
         local key = State.tile_key(x, y)
         local group = trees[key]
         if not group then
@@ -199,18 +260,20 @@ function Stress.compute_cell(surface, cell_x, cell_y)
         group.count = group.count + 1
       else
         supports[#supports + 1] = {
-          x = x, y = y, strength_centi = spec.strength_centi, radius = spec.radius,
+          x = math.floor(entity.position.x), y = math.floor(entity.position.y),
+          px = entity.position.x, py = entity.position.y,
+          strength_centi = spec.strength_centi, radius = spec.radius,
         }
       end
     end
   end
   for _, group in pairs(trees) do
     supports[#supports + 1] = {
-      x = group.x, y = group.y, radius = C.BASE_RADIUS,
+      x = group.x, y = group.y, px = group.x + 0.5, py = group.y + 0.5,
+      radius = C.TREE_RADIUS,
       strength_centi = math.min(C.TREE_CAP_PER_TILE, group.count * C.TREE_STRENGTH),
     }
   end
-
   local floors, floor_tiles = {}, {}
   for dy = 0, 1 do
     for dx = 0, 1 do
@@ -227,7 +290,10 @@ function Stress.compute_cell(surface, cell_x, cell_y)
     open = open, supports = supports, floors = floors, floor_tiles = floor_tiles,
   }, cell_x, cell_y)
   if room_stability and room_stability(surface.name, cell_x, cell_y) then
-    return 0, { open_micro = terms.open_micro, support_micro = terms.support_micro, floor_centi = terms.floor_centi, stable = true }
+    return 0, {
+      open_micro = terms.open_micro, support_micro = terms.support_micro,
+      support_centi = terms.support_centi, floor_centi = terms.floor_centi, stable = true,
+    }
   end
   return score, terms
 end
@@ -291,6 +357,12 @@ function Stress.recompute(surface, cell_x, cell_y)
   local ss = state and state.surfaces[surface.name]
   if not ss then return 0 end
   cell_x, cell_y = 2 * math.floor(cell_x / 2), 2 * math.floor(cell_y / 2)
+  if Stress.is_exempt(surface.name) then
+    local pending = Stress.get_collapse_job(state, surface.name, cell_x, cell_y)
+    if pending then remove_collapse_job(state, pending) end
+    clear_warning(ss, State.tile_key(cell_x, cell_y))
+    return 0
+  end
   local score = Stress.compute_cell(surface, cell_x, cell_y)
   local key = State.tile_key(cell_x, cell_y)
   local pending = Stress.get_collapse_job(state, surface.name, cell_x, cell_y)
@@ -310,6 +382,7 @@ end
 function Stress.invalidate(surface, x, y, radius)
   local state = State.active(true)
   if not state or not surface or not surface.valid or not state.surfaces[surface.name] then return end
+  if Stress.is_exempt(surface.name) then return end
   radius = radius or C.BASE_RADIUS
   local min_x = 2 * math.floor((x - radius - 1) / 2)
   local max_x = 2 * math.floor((x + radius + 1) / 2)
@@ -360,6 +433,16 @@ function Stress.process_dirty(budget)
 end
 
 local BIG_THREATS = { ["segmented-unit"] = true, segment = true, ["spider-unit"] = true, ["spider-leg"] = true }
+local ROBOT_TYPES = {
+  ["construction-robot"] = true, ["logistic-robot"] = true,
+  ["combat-robot"] = true, ["capture-robot"] = true,
+}
+
+local function is_robot(entity)
+  local entity_type = entity.type
+  if ROBOT_TYPES[entity_type] then return true end
+  return type(entity_type) == "string" and entity_type:sub(-6) == "-robot"
+end
 local pool_tiles = {
   water = true, deepwater = true, ["deepwater-green"] = true,
   lava = true, ["lava-hot"] = true, ["oil-ocean-shallow"] = true, ["oil-ocean-deep"] = true,
@@ -388,7 +471,7 @@ local function fill_tile(state, surface, x, y)
   for _, entity in ipairs(entities) do
     if entity.valid and centered_in_tile(entity, x, y) then
       local preserved = entity.type == "resource" or entity.name == "character-corpse"
-        or entity.type == "item-entity" or BIG_THREATS[entity.type]
+        or entity.type == "item-entity" or BIG_THREATS[entity.type] or is_robot(entity)
       if not preserved and (entity.type == "character" or entity.health) then
         Safety.cool(entity)
         entity.die()
@@ -425,6 +508,7 @@ end
 -- 2×2 单元按中心核采样：相邻单元中心偏移为 (2du,2dv)，天然满足旋转/镜像对称。
 local function spread_cells(state, surface, job)
   local cells = {}
+  if Stress.is_exempt(surface.name) then return cells end
   for _, offset in ipairs(Stress.spread_offsets(C.BASE_RADIUS)) do
     local cx, cy = job.x + offset.dx, job.y + offset.dy
     local score = Stress.compute_cell(surface, cx, cy)
@@ -447,6 +531,10 @@ function Stress.execute_job(state, job)
   local ss = state.surfaces[job.surface_name]
   if not surface or not surface.valid or not ss then return "stale" end
   local warning_key = State.tile_key(job.x, job.y)
+  if Stress.is_exempt(job.surface_name) then
+    clear_warning(ss, warning_key)
+    return "exempt"
+  end
 
   -- 到期以当前几何重判；倒计时内新增支撑可以取消震中。
   local score = Stress.compute_cell(surface, job.x, job.y)
@@ -510,7 +598,7 @@ end
 function Stress.sparse_collapse(surface, center_x, center_y, radius)
   local state = State.active(true)
   local ss = state and state.surfaces[surface.name]
-  if not ss then return 0 end
+  if not ss or Stress.is_exempt(surface.name) then return 0 end
   local rocks = 0
   local min_x = 2 * math.floor((center_x - radius) / 2)
   local max_x = 2 * math.floor((center_x + radius) / 2)
@@ -555,18 +643,27 @@ function Stress.leave(state)
   state.jobs.collapses, state.jobs.collapses_index = {}, {}
 end
 
-local function entity_changed(event)
-  local entity = event.entity or event.destination
+function Stress.invalidate_entity(entity)
   if not entity or not entity.valid then return end
   local spec = support_for(entity)
-  if spec then Stress.invalidate(entity.surface, math.floor(entity.position.x), math.floor(entity.position.y), spec.radius) end
+  if spec then
+    Stress.invalidate(entity.surface, math.floor(entity.position.x), math.floor(entity.position.y), spec.radius)
+  end
+end
+
+local function entity_changed(event)
+  Stress.invalidate_entity(event.entity)
+  Stress.invalidate_entity(event.destination)
+  Stress.invalidate_entity(event.source)
 end
 
 for _, name in ipairs({
   "on_built_entity", "on_robot_built_entity", "script_raised_built", "script_raised_revive",
   "on_player_mined_entity", "on_robot_mined_entity", "on_entity_died", "script_raised_destroy",
+  "on_entity_cloned", "on_entity_settings_pasted",
+  "on_player_rotated_entity", "on_player_flipped_entity",
 }) do
-  Event.add(defines.events[name], entity_changed)
+  if defines.events[name] then Event.add(defines.events[name], entity_changed) end
 end
 
 local function tiles_changed(event)

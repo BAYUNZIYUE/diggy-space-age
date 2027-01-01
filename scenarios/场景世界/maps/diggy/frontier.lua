@@ -9,10 +9,15 @@ local Resources = require("maps.diggy.resources")
 local Frontier = {}
 local CAUSE_ID = { player = 1, damage = 2, script = 3, robot = 4, test = 5 }
 local geometry_listener = nil
+local entity_listener = nil
 local first_open_hooks = {}
 
 function Frontier.set_geometry_listener(listener)
   geometry_listener = listener
+end
+
+function Frontier.set_entity_listener(listener)
+  entity_listener = listener
 end
 
 function Frontier.add_first_open_hook(hook)
@@ -21,6 +26,10 @@ end
 
 local function geometry_changed(surface, x, y, radius)
   if geometry_listener then geometry_listener(surface, x, y, radius) end
+end
+
+local function entity_changed(surface, entity, added, record)
+  if entity_listener then entity_listener(surface, entity, added, record) end
 end
 
 local function tile_job_key(surface_name, x, y)
@@ -46,6 +55,7 @@ local function register_cover(ss, x, y, entity)
     ss.covers[key] = covers
   end
   covers[#covers + 1] = record
+  State.set_cover_count(ss, x, y, #covers)
   if record.unit then ss.cover_units[tostring(record.unit)] = key end
   return record
 end
@@ -59,7 +69,9 @@ local function create_cover(surface, ss, x, y, name, px, py)
     create_build_effect_smoke = false,
     spawn_decorations = false,
   }
-  return register_cover(ss, x, y, entity)
+  local record = register_cover(ss, x, y, entity)
+  if entity and entity.valid then entity_changed(surface, entity, true, record) end
+  return record
 end
 
 --- 在虚空格放本地地板与原生覆盖物。replace=true 仅供塌方/专项测试重建覆盖。
@@ -72,17 +84,20 @@ function Frontier.make_wall(surface, x, y, replace)
   if not tile.valid or (tile.name ~= "out-of-map" and not replace) then return false end
   if replace and State.cover_count(ss, x, y) > 0 then return false end
 
-  surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, x, y), position = { x, y } } }, false, false)
+  surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, x, y), position = { x, y } } }, true, false)
   local theme = Rules.THEMES[surface.name]
   if surface.name == "gleba" then
-    local count = 2 + math.floor(Hash.unit(state.seed, surface.name, x, y, "tree-count") * 3)
+    -- 句芒星前沿密度减半：每格 1～2 棵树；层叠石 50% 概率出现。
+    local count = 1 + math.floor(Hash.unit(state.seed, surface.name, x, y, "tree-count") * 2)
     local offsets = { { -0.25, -0.25 }, { 0.25, -0.25 }, { -0.25, 0.25 }, { 0.25, 0.25 } }
     for i = 1, count do
       local tree = theme.trees[Hash.index(state.seed, surface.name, x, y, "tree-" .. i, #theme.trees)]
       create_cover(surface, ss, x, y, tree, x + 0.5 + offsets[i][1], y + 0.5 + offsets[i][2])
     end
-    local seam = theme.seams[Hash.index(state.seed, surface.name, x, y, "stromatolite", #theme.seams)]
-    create_cover(surface, ss, x, y, seam)
+    if Hash.unit(state.seed, surface.name, x, y, "stromatolite-present") < 0.5 then
+      local seam = theme.seams[Hash.index(state.seed, surface.name, x, y, "stromatolite", #theme.seams)]
+      create_cover(surface, ss, x, y, seam)
+    end
   else
     local wall = Hash.weighted(theme.walls, Hash.unit(state.seed, surface.name, x, y, "wall-kind"))
     create_cover(surface, ss, x, y, wall.name)
@@ -91,7 +106,7 @@ function Frontier.make_wall(surface, x, y, replace)
       create_cover(surface, ss, x, y, chimney)
     end
   end
-  geometry_changed(surface, x, y, Rules.STRESS.BASE_RADIUS)
+  geometry_changed(surface, x, y, Rules.STRESS.NATURAL_RADIUS or Rules.STRESS.BASE_RADIUS)
   Frontier.prune_invalid_covers_near(state, surface, x, y)
   return State.cover_count(ss, x, y) > 0
 end
@@ -126,6 +141,7 @@ local function remove_cover(ss, x, y, source_unit, source_entity)
   local cover = table.remove(covers, index)
   if cover.unit then ss.cover_units[tostring(cover.unit)] = nil end
   if #covers == 0 then ss.covers[key] = nil end
+  State.set_cover_count(ss, x, y, #covers)
   return cover
 end
 
@@ -152,6 +168,7 @@ function Frontier.dig_tile(surface, x, y, cause, source_unit, source_entity)
   if covers and #covers > 0 then
     local cover = remove_cover(ss, x, y, source_unit, source_entity)
     if not cover then return false end
+    entity_changed(surface, cover.entity, false, cover)
     if not source_unit and not source_entity and cover.entity and cover.entity.valid then cover.entity.destroy() end
     geometry_changed(surface, x, y, Rules.STRESS.BASE_RADIUS)
     if State.cover_count(ss, x, y) > 0 then return "cover" end
@@ -196,7 +213,7 @@ local function open_job(state, job)
   -- 原子登记必须先于资源与后续队列；同格再次进入只能清塌方覆盖。
   State.mark_opened(ss, job.x, job.y)
   ss.stats.first_opens = ss.stats.first_opens + 1
-  surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, job.x, job.y), position = { job.x, job.y } } }, false, false)
+  surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, job.x, job.y), position = { job.x, job.y } } }, true, false)
   Resources.reveal(state, surface, job.x, job.y)
   for _, hook in ipairs(first_open_hooks) do hook(state, surface, job.x, job.y) end
   advance_frontier(state, surface, job.x, job.y)
@@ -215,14 +232,16 @@ function Frontier.open_carved_tile(state, surface, x, y)
   if covers then
     for i = #covers, 1, -1 do
       local record = table.remove(covers, i)
+      entity_changed(surface, record.entity, false, record)
       if record.unit then ss.cover_units[tostring(record.unit)] = nil end
       if record.entity and record.entity.valid then record.entity.destroy() end
     end
     ss.covers[key] = nil
+    State.set_cover_count(ss, x, y, 0)
   end
   State.mark_opened(ss, x, y)
   ss.stats.first_opens = ss.stats.first_opens + 1
-  surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, x, y), position = { x, y } } }, false, false)
+  surface.set_tiles({ { name = Generator.floor_tile(state, surface.name, x, y), position = { x, y } } }, true, false)
   Resources.reveal(state, surface, x, y)
   advance_frontier(state, surface, x, y)
   geometry_changed(surface, x, y, Rules.STRESS.BASE_RADIUS + 2)
@@ -242,6 +261,7 @@ local function prune_cover_list(state, surface, ss, key, covers)
   for i = #covers, 1, -1 do
     local record = covers[i]
     if not record.restoring and not (record.entity and record.entity.valid) then
+      entity_changed(surface, record.entity, false, record)
       if record.unit then ss.cover_units[tostring(record.unit)] = nil end
       table.remove(covers, i)
       removed = removed + 1
@@ -251,6 +271,7 @@ local function prune_cover_list(state, surface, ss, key, covers)
   if removed > 0 then
     local tx, ty = key:match("^(%-?%d+),(%-?%d+)$")
     tx, ty = tonumber(tx), tonumber(ty)
+    if tx and ty then State.set_cover_count(ss, tx, ty, #covers) end
     if tx and not State.is_opened(ss, tx, ty) then
       local tile = surface.get_tile(tx, ty)
       if tile.valid and tile.name ~= "out-of-map" then Frontier.make_wall(surface, tx, ty, true) end
@@ -354,6 +375,7 @@ function Frontier.process_restores()
           record.health = entity.health
           record.entity, record.unit, record.restoring = entity, entity.unit_number, nil
           if record.unit then ss.cover_units[tostring(record.unit)] = State.tile_key(job.x, job.y) end
+          entity_changed(surface, entity, true, record)
           table.remove(state.jobs.restores, index)
         end
       end
@@ -395,52 +417,12 @@ Event.add(defines.events.script_raised_destroy, function(event)
   Frontier.dig_tile(entity.surface, x, y, "script", entity.unit_number, entity)
 end)
 
-Event.add(defines.events.on_marked_for_deconstruction, function(event)
-  local state = event_cover(event)
-  if not state then return end
-  local player = event.player_index and game.get_player(event.player_index)
-  local force = player and player.force or game.forces.player
-  if event.entity.to_be_deconstructed(force) then event.entity.cancel_deconstruction(force) end
-end)
-
 Event.add(defines.events.on_robot_mined_entity, function(event)
   local state, ss, x, y, entity = event_cover(event)
   if not state then return end
-  if event.buffer then event.buffer.clear() end
-  local key = State.tile_key(x, y)
-  local covers = ss.covers[key]
-  local index, record
-  for i, cover in ipairs(covers or {}) do
-    if (entity.unit_number and cover.unit == entity.unit_number) or (not entity.unit_number and cover.entity == entity) then
-      record = cover
-      break
-    end
-  end
-  if not record then return end
-  if record.unit then ss.cover_units[tostring(record.unit)] = nil end
-  local health = entity.health
-  local surface = entity.surface
-  local surface_name = surface.name
-  entity.destroy()
-  local replacement = surface.create_entity {
-    name = record.name, position = { record.px, record.py }, force = "neutral",
-    raise_built = false, create_build_effect_smoke = false, spawn_decorations = false,
-  }
-  if replacement then
-    replacement.health = math.min(health, replacement.max_health)
-    record.health = replacement.health
-    record.entity, record.unit = replacement, replacement.unit_number
-    if record.unit then ss.cover_units[tostring(record.unit)] = key end
-  else
-    record.health = health
-    record.entity, record.unit, record.restoring = nil, nil, true
-    state.jobs.restores[#state.jobs.restores + 1] = {
-      run_id = state.run_id, surface_name = surface_name, x = x, y = y,
-      name = record.name, cover_id = record.id, health = health,
-    }
-  end
-  ss.stats.robot_restores = ss.stats.robot_restores + 1
-  -- 不调用 dig_tile、不登记 opened；机器人永远不是常规挖矿路径。
+  -- 机器人正常挖掘前沿覆盖物：保留机器人 buffer 与产出，不还原覆盖物，
+  -- 走 dig_tile 完成记录移除、首开结算、资源显影与后续随机事件。
+  Frontier.dig_tile(entity.surface, x, y, "robot", entity.unit_number, entity)
 end)
 
 -- §6.2 Lean 对齐用纯函数：给定 opened/newly_opened 列表，返回按 (x,y) 字典序的完整前沿写入列表。

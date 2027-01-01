@@ -13,10 +13,13 @@ Rules.INFINITE_MAX_DISTANCE = 112
 Rules.INFINITE_AMOUNT = 300000
 Rules.SPECIAL_CHANCE = 0.006
 
--- §2.6 定点应力常量。强度均为百分之一，核为 1e6 量化整数。
+-- §2.6 定点应力常量。强度均为百分之一，开放度核为 1e6 量化整数。
+-- 支撑判定改为“避雷针式硬圆”：2×2 单元中心到实体中心距离 <= 支撑半径即贡献全额强度。
 Rules.STRESS = {
   BASE_RADIUS = 4,
-  MAX_RADIUS = 10,
+  MAX_SUPPORT_RADIUS = 13,
+  MAX_RADIUS = 13,
+  -- 开放度核向量半径（保持与 Lean kernel 向量一致；应力不再按支撑半径采样核）。
   RADII = { 4, 5, 6, 7, 8, 10 },
   MICRO = 1000000,
   LOAD_CENTI = 400,
@@ -26,30 +29,47 @@ Rules.STRESS = {
   SPREAD_FACTOR = 16,
   DIRTY_BUDGET = 8,
   COLLAPSE_BUDGET = 1,
-  SUPPORT = { ["stone-wall"] = 500, gate = 200, market = 900, ["nuclear-reactor"] = 400 },
-  NATURAL = {
-    ["big-rock"] = 200, ["big-sand-rock"] = 200, ["huge-rock"] = 250,
-    ["big-volcanic-rock"] = 200, ["huge-volcanic-rock"] = 250,
-    ["big-fulgora-rock"] = 200, fulgurite = 200, ["fulgurite-small"] = 200,
-    ["lithium-iceberg-big"] = 200, ["lithium-iceberg-huge"] = 250,
-    ["iron-stromatolite"] = 200, ["copper-stromatolite"] = 200,
-    ["vulcanus-chimney"] = 200, ["vulcanus-chimney-faded"] = 200,
-    ["vulcanus-chimney-cold"] = 200, ["vulcanus-chimney-short"] = 200,
-    ["vulcanus-chimney-truncated"] = 200,
-    ["fulgoran-ruin-vault"] = 200, ["fulgora-sunk-ruin-big"] = 200,
-    ["fulgora-sunk-ruin-medium-tall"] = 200,
+  -- 句芒星无需支撑，不参与应力/塌方/热区流程。
+  EXEMPT_SURFACES = { gleba = true },
+  -- 品质 0..4 = 普通/精良/稀有/史诗/传说（Factorio 实际 quality.level 0/1/2/3/5 由 Stress 映射）。
+  SUPPORT = {
+    ["stone-wall"] = { radii = { 7, 8, 9, 11, 13 }, strengths = { 80, 95, 110, 140, 180 } },
+    ["small-electric-pole"] = { radii = { 4, 5, 6, 7, 8 }, strengths = { 80, 85, 90, 100, 110 } },
+    ["medium-electric-pole"] = { radii = { 5, 6, 7, 8, 9 }, strengths = { 80, 90, 100, 115, 130 } },
+    ["big-electric-pole"] = { radii = { 6, 7, 8, 10, 11 }, strengths = { 80, 100, 120, 150, 180 } },
+    substation = { radii = { 5, 6, 7, 8, 10 }, strengths = { 80, 90, 100, 115, 140 } },
+    gate = { radii = { 4, 5, 6, 7, 8 }, strengths = { 80, 85, 90, 95, 100 } },
+    market = { radii = { 5 }, strengths = { 150 } },
+    ["nuclear-reactor"] = { radii = { 5 }, strengths = { 100 } },
   },
-  TREE_STRENGTH = 50,
-  TREE_CAP_PER_TILE = 200,
+  NATURAL = {
+    ["big-rock"] = 40, ["big-sand-rock"] = 40, ["big-volcanic-rock"] = 40,
+    ["big-fulgora-rock"] = 40, fulgurite = 40, ["fulgurite-small"] = 40,
+    ["lithium-iceberg-big"] = 40, ["iron-stromatolite"] = 40, ["copper-stromatolite"] = 40,
+    ["vulcanus-chimney"] = 40, ["vulcanus-chimney-faded"] = 40,
+    ["vulcanus-chimney-cold"] = 40, ["vulcanus-chimney-short"] = 40,
+    ["vulcanus-chimney-truncated"] = 40,
+    ["fulgoran-ruin-vault"] = 40, ["fulgora-sunk-ruin-big"] = 40,
+    ["fulgora-sunk-ruin-medium-tall"] = 40,
+    ["huge-rock"] = 60, ["huge-volcanic-rock"] = 60, ["lithium-iceberg-huge"] = 60,
+  },
+  NATURAL_PREFIXES = { ["vulcanus-chimney"] = 40, ["fulgora-sunk-ruin-"] = 40 },
+  NATURAL_RADIUS = 4,
+  TREE_STRENGTH = 20,
+  TREE_CAP_PER_TILE = 60,
+  TREE_RADIUS = 4,
   FLOORS = {
-    ["stone-brick"] = 3, ["stone-path"] = 3, ["frozen-stone-path"] = 3,
-    concrete = 4, ["hazard-concrete-left"] = 4, ["hazard-concrete-right"] = 4,
-    ["frozen-concrete"] = 4, ["frozen-hazard-concrete-left"] = 4, ["frozen-hazard-concrete-right"] = 4,
-    ["refined-concrete"] = 6, ["refined-hazard-concrete-left"] = 6, ["refined-hazard-concrete-right"] = 6,
-    ["frozen-refined-concrete"] = 6, ["frozen-refined-hazard-concrete-left"] = 6,
-    ["frozen-refined-hazard-concrete-right"] = 6,
+    ["stone-brick"] = 60, ["stone-path"] = 60, ["frozen-stone-path"] = 60,
+    concrete = 80, ["hazard-concrete-left"] = 80, ["hazard-concrete-right"] = 80,
+    ["frozen-concrete"] = 80, ["frozen-hazard-concrete-left"] = 80, ["frozen-hazard-concrete-right"] = 80,
+    ["refined-concrete"] = 120, ["refined-hazard-concrete-left"] = 120, ["refined-hazard-concrete-right"] = 120,
+    ["frozen-refined-concrete"] = 120, ["frozen-refined-hazard-concrete-left"] = 120,
+    ["frozen-refined-hazard-concrete-right"] = 120,
   },
 }
+
+-- 地板变体成片选择的低频值噪声尺度（格）；避免逐格随机抽变体出现棋盘格。
+Rules.FLOOR_PATCH_SCALE = 14
 
 Rules.THEMES = {
   nauvis = {
@@ -166,8 +186,36 @@ Rules.SPAWN_PATCHES = {
 }
 Rules.SPAWN_PATCH_AMOUNT = 5000
 Rules.SPAWN_WATER = { x = 0, y = -7, size = 3 }
-Rules.SPAWN_PILLARS = { { -9, 0 }, { 9, 0 }, { 0, -9 }, { 0, 9 } }
+-- 出生支柱布局。默认 A：与现有四根同网格（间距 9）补满 3×3；
+-- B：现有四根不动，出生点正中再补 3×3。每项为 {x,y}，可选 quality（默认普通）。
+Rules.SPAWN_PILLAR_LAYOUT = "A"
+Rules.SPAWN_PILLAR_LAYOUTS = {
+  A = {
+    { -9, -9 }, { 0, -9 }, { 9, -9 },
+    { -9, 0 }, { 0, 0 }, { 9, 0 },
+    { -9, 9 }, { 0, 9 }, { 9, 9 },
+  },
+  -- B：现有四向柱不动，出生点正中紧挨 3×3，共 13 根（不含四角）。
+  B = {
+    { 0, -9 }, { -9, 0 }, { 9, 0 }, { 0, 9 },
+    { -1, -1 }, { 0, -1 }, { 1, -1 },
+    { -1, 0 }, { 0, 0 }, { 1, 0 },
+    { -1, 1 }, { 0, 1 }, { 1, 1 },
+  },
+}
+Rules.SPAWN_PILLARS = Rules.SPAWN_PILLAR_LAYOUTS[Rules.SPAWN_PILLAR_LAYOUT]
 Rules.SPAWN_CHEST = { x = 2, y = 2 }
+
+-- Diggy 出生点市场常驻石墙（仅登记的出生市场；不参与随机轮换，不随刷新浮动）。
+-- 普通品质；count/price 为整组件数与总价，默认沿用框架 stone-wall 报价：
+-- 可放置物 1 件/组，普通基础价 10.7696 固定向上取整为 11 金，折扣口径同框架常驻商品。
+Rules.SPAWN_MARKET_WALL = {
+  enabled = true,
+  item = "stone-wall",
+  quality = "normal",
+  count = 1,
+  price = 11,
+}
 
 -- §2.7 宝箱、蛇形洞、房间与守卫。
 Rules.CAVERNS = {

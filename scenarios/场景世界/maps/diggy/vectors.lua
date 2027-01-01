@@ -66,9 +66,10 @@ local function emit_kernel()
 end
 
 local function emit_quality()
+  -- 品质等级使用 Factorio 实际 level 0/1/2/3/5；半径取普通石墙的新支撑表 [7,8,9,11,13]。
   for _, level in ipairs({ 0, 1, 2, 3, 5 }) do
     emit(string.format("{\"kind\":\"quality\",\"level\":%d,\"R\":%d}",
-      level, Stress.quality_radius(level)))
+      level, Stress.quality_radius(level, "stone-wall")))
   end
 end
 
@@ -95,8 +96,9 @@ local function emit_stress()
   stress_line("collapse_exact", 892500, {}, 0)
   stress_line("collapse_plus_1", 892501, { { 1, 399 } }, 0)
   stress_line("four_point_zero", 1000000, {}, 0)
-  stress_line("wall_and_floor", 900000, { { 500, 20000 } }, 1)
-  stress_line("two_supports", 900000, { { 500, 20000 }, { 50, 1000 } }, 1)
+  -- 硬圆模型下命中支撑按全额强度计入：support_micro = 1,000,000；未命中为 0。
+  stress_line("wall_and_floor", 900000, { { 80, 1000000 } }, 60)
+  stress_line("two_supports", 900000, { { 80, 1000000 }, { 20, 1000000 } }, 60)
 end
 
 local function emit_frontier(id, opened, newly)

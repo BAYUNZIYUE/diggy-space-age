@@ -36,11 +36,11 @@ private def emitQuality : IO Unit := do
   for quality in Quality.all do
     IO.println <|
       "{\"kind\":\"quality\",\"level\":" ++ toString quality.level ++
-      ",\"R\":" ++ toString quality.radius.toNat ++ "}"
+      ",\"R\":" ++ toString quality.radius ++ "}"
 
 private def emitStress (id : String) (openMicro : Int) (supports : List Support)
     (floorCenti : Int) : IO Unit := do
-  let value := stress openMicro supports floorCenti
+  let value := clampedStress openMicro supports floorCenti
   let expiry := resolveCountdown value
   IO.println <|
     "{\"kind\":\"stress\",\"id\":\"" ++ id ++ "\",\"open_micro\":" ++
@@ -58,8 +58,8 @@ private def emitStressVectors : IO Unit := do
   emitStress "collapse_exact" 892500 [] 0
   emitStress "collapse_plus_1" 892501 [⟨1, 399⟩] 0
   emitStress "four_point_zero" 1000000 [] 0
-  emitStress "wall_and_floor" 900000 [⟨500, 20000⟩] 1
-  emitStress "two_supports" 900000 [⟨500, 20000⟩, ⟨50, 1000⟩] 1
+  emitStress "wall_and_floor" 900000 [fullSupport 80] 60
+  emitStress "two_supports" 900000 [fullSupport 80, fullSupport 20] 60
 
 private def emitFrontier (id : String) (opened newly : List Coord) : IO Unit :=
   IO.println <|

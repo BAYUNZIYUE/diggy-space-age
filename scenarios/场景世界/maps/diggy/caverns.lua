@@ -159,7 +159,10 @@ local function find_room_position(state, surface, room, name, attempt)
   return target
 end
 
+local NO_NATIVE_BUG_SURFACES = { fulgora = true, aquilo = true }
+
 local function spawner_for(surface_name, x, y, d)
+  if NO_NATIVE_BUG_SURFACES[surface_name] then return nil end
   if surface_name == "gleba" then
     return d >= 200 and "gleba-spawner" or "gleba-spawner-small"
   elseif surface_name ~= "vulcanus" then
@@ -188,7 +191,7 @@ local function register_room(state, surface, room)
         tiles[#tiles + 1] = { name = "water", position = { x = room.x + dx, y = room.y + dy } }
       end
     end
-    surface.set_tiles(tiles, false, false)
+    surface.set_tiles(tiles, true, false)
     surface.create_entity { name = "fish", position = { x = room.x - 0.5, y = room.y + 0.5 }, force = "neutral" }
     surface.create_entity { name = "fish", position = { x = room.x + 1.5, y = room.y - 0.5 }, force = "neutral" }
     return record
@@ -207,7 +210,7 @@ local function register_room(state, surface, room)
     end
   end
 
-  if room.kind == "nest" or room.kind == "treasury" then
+  if (room.kind == "nest" or room.kind == "treasury") and not NO_NATIVE_BUG_SURFACES[surface.name] then
     local count = 1 + math.floor(Hash.unit(state.seed, surface.name, room.x, room.y, "room-guard-count") * 3)
     local name = worm_name(depth(room.x, room.y))
     for i = 1, count do
@@ -279,6 +282,7 @@ end
 
 local function schedule_room_collapse(state, room)
   if room.collapse_scheduled or room.kind == "oasis" then return end
+  if Rules.STRESS.EXEMPT_SURFACES[room.surface_name] then return end
   room.collapse_scheduled = true
   room.guards_dead_tick = game.tick
   local job = {
