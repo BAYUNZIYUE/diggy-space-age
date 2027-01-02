@@ -62,14 +62,32 @@ function Resources.ordinary_plan(state, surface_name, x, y, _selected)
   return best
 end
 
+-- 特殊发现条目按是否带 extra_chance 拆成两条流：base（无 extra_chance）沿用旧算法，结果逐格不变；
+-- extra 走独立 Hash 流，只在 base 未命中时按条目顺序再抽，因此不稀释 base 密度。
+local special_base, special_extra = {}, {}
+for surface_name, entries in pairs(Rules.SPECIALS) do
+  special_base[surface_name], special_extra[surface_name] = {}, {}
+  for _, entry in ipairs(entries) do
+    local target = entry.extra_chance and special_extra[surface_name] or special_base[surface_name]
+    target[#target + 1] = entry
+  end
+end
+
 function Resources.special_plan(state, surface_name, x, y)
   local entries = Rules.SPECIALS[surface_name]
   if not state or not entries or depth(x, y) < 20 then return nil end
-  if Hash.unit(state.seed, surface_name, x, y, "special-chance") >= Rules.SPECIAL_CHANCE then return nil end
-  local available = eligible(entries, depth(x, y))
-  if #available == 0 then return nil end
-  local entry = available[Hash.index(state.seed, surface_name, x, y, "special-kind", #available)]
-  return { name = entry.name, amount = entry.amount }
+  local available = eligible(special_base[surface_name], depth(x, y))
+  if #available > 0 and Hash.unit(state.seed, surface_name, x, y, "special-chance") < Rules.SPECIAL_CHANCE then
+    local entry = available[Hash.index(state.seed, surface_name, x, y, "special-kind", #available)]
+    return { name = entry.name, amount = entry.amount }
+  end
+  for _, entry in ipairs(special_extra[surface_name]) do
+    if depth(x, y) >= (entry.min_depth or 0)
+      and Hash.unit(state.seed, surface_name, x, y, "special-extra-" .. entry.name) < entry.extra_chance then
+      return { name = entry.name, amount = entry.amount }
+    end
+  end
+  return nil
 end
 
 function Resources.richness_example(surface_name, at_depth)
@@ -135,7 +153,7 @@ function Resources.reveal(state, surface, x, y)
     entity = create_resource(surface, x, y, plan.name, plan.amount)
     if entity then ss.stats.resources_created = ss.stats.resources_created + 1 end
   end
-  if not resource_in_tile(surface, x, y) then
+  if not entity and not resource_in_tile(surface, x, y) then
     local special = Resources.special_plan(state, surface.name, x, y)
     if special then
       local spec = {
@@ -145,12 +163,27 @@ function Resources.reveal(state, surface, x, y)
         force = "neutral",
         raise_built = false,
         create_build_effect_smoke = false,
+        -- 特殊发现不需要原生装饰；也避免 fluorine-vent/crude-oil 等流体资源创建时刷出多余贴图实体。
+        spawn_decorations = false,
       }
       local discovered = surface.create_entity(spec)
       if discovered then ss.stats.special_created = ss.stats.special_created + 1 end
     end
   end
   return entity
+end
+
+--- 纯函数：与 reveal 同一优先级（无限矿点 → 普通脉 → 特殊发现），返回该格首开时会实体化的资源名与来源；
+--- 无则返回 nil。只读 state，不访问表面；供静态液体池等预检使用，并与 reveal 对照测试。
+function Resources.resource_planned(state, surface_name, x, y)
+  local ss = state and state.surfaces and state.surfaces[surface_name]
+  local site = ss and ss.infinite_sites and ss.infinite_sites[1]
+  if site and site_contains(site, x, y) then return site.name, "infinite" end
+  local plan = Resources.ordinary_plan(state, surface_name, x, y)
+  if plan then return plan.name, "ordinary" end
+  local special = Resources.special_plan(state, surface_name, x, y)
+  if special then return special.name, "special" end
+  return nil
 end
 
 function Resources.populate_spawn(surface, name)

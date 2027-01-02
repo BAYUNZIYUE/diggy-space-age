@@ -198,10 +198,392 @@ local function support_for(entity)
 end
 Stress.support_for = support_for
 
+-- 运行时支撑索引：按 32×32 chunk 维护支撑实体记录，并按 2×2 单元缓存 support_centi。
+-- 只存模块级 Lua 表，不写入 storage；读档/重建时自动失效重建。
+local RUNTIME_CHUNK = Rules.CHUNK_SIZE
+local CHUNK_CELLS = RUNTIME_CHUNK / 2
+local runtime = nil
+
+local function reset_runtime()
+  runtime = nil
+end
+
+local function runtime_for(state)
+  if not runtime or runtime.state ~= state or runtime.run_id ~= state.run_id then
+    runtime = { state = state, run_id = state.run_id, surfaces = {} }
+  end
+  return runtime
+end
+
+local function surface_runtime(state, surface)
+  local rt = runtime_for(state)
+  local sr = rt.surfaces[surface.name]
+  if not sr or sr.surface ~= surface then
+    sr = { surface = surface, chunks = {} }
+    rt.surfaces[surface.name] = sr
+  end
+  return sr
+end
+
+local function get_chunk(sr, cx, cy, create)
+  local row = sr.chunks[cx]
+  local chunk = row and row[cy]
+  if not chunk and create then
+    if not row then
+      row = {}
+      sr.chunks[cx] = row
+    end
+    chunk = {
+      cx = cx, cy = cy,
+      supports = {}, trees = {}, tree_groups = {},
+      support_ready = false, cells_ready = false,
+    }
+    row[cy] = chunk
+  end
+  return chunk
+end
+
+local function entity_position_key(name, x, y)
+  -- 自然岩石/树等没有 unit_number；按名称与精确位置区分，避免半格量化后重叠实体丢记录。
+  return name .. "@" .. string.format("%.17g,%.17g", x, y)
+end
+
+local function support_entity_key(entity)
+  if entity.unit_number then return entity.unit_number end
+  return entity_position_key(entity.name, entity.position.x, entity.position.y)
+end
+
+local function cover_support_key(record)
+  if record.unit then return record.unit end
+  return entity_position_key(record.name, record.px, record.py)
+end
+
+local function tree_tile_index(chunk, tx, ty)
+  return (ty - chunk.cy * RUNTIME_CHUNK) * RUNTIME_CHUNK
+    + (tx - chunk.cx * RUNTIME_CHUNK) + 1
+end
+
+local function add_tree_record(chunk, key, tx, ty)
+  if chunk.trees[key] then return 0 end
+  local idx = tree_tile_index(chunk, tx, ty)
+  chunk.trees[key] = { tile_idx = idx }
+  local group = chunk.tree_groups[idx]
+  local old_strength = group and group.strength or 0
+  if not group then
+    group = {
+      x = tx, y = ty, px2 = 2 * tx + 1, py2 = 2 * ty + 1,
+      radius = C.TREE_RADIUS, count = 0, strength = 0,
+    }
+    chunk.tree_groups[idx] = group
+  end
+  group.count = group.count + 1
+  group.strength = math.min(C.TREE_CAP_PER_TILE, group.count * C.TREE_STRENGTH)
+  return group.strength - old_strength
+end
+
+local function remove_tree_by_record(chunk, record)
+  local rec = chunk.trees[record]
+  if not rec then return 0 end
+  chunk.trees[record] = nil
+  local group = chunk.tree_groups[rec.tile_idx]
+  if not group then return 0 end
+  local old_strength = group.strength
+  group.count = group.count - 1
+  if group.count <= 0 then
+    chunk.tree_groups[rec.tile_idx] = nil
+    return -old_strength
+  end
+  group.strength = math.min(C.TREE_CAP_PER_TILE, group.count * C.TREE_STRENGTH)
+  return group.strength - old_strength
+end
+
+local function add_support_to_chunk_cells(cells, target_cx, target_cy, px2, py2, radius, strength)
+  if strength == 0 then return end
+  local limit = 2 * radius
+  local limit_sq = limit * limit
+  local kmin = math.ceil((px2 - limit - 2) / 4)
+  local kmax = math.floor((px2 + limit - 2) / 4)
+  local lmin = math.ceil((py2 - limit - 2) / 4)
+  local lmax = math.floor((py2 + limit - 2) / 4)
+  local tkm = target_cx * CHUNK_CELLS
+  local tkm_max = tkm + CHUNK_CELLS - 1
+  if kmin < tkm then kmin = tkm end
+  if kmax > tkm_max then kmax = tkm_max end
+  local tlm = target_cy * CHUNK_CELLS
+  local tlm_max = tlm + CHUNK_CELLS - 1
+  if lmin < tlm then lmin = tlm end
+  if lmax > tlm_max then lmax = tlm_max end
+  if kmin > kmax or lmin > lmax then return end
+  for l = lmin, lmax do
+    local dy2 = py2 - (4 * l + 2)
+    local dy2_sq = dy2 * dy2
+    if dy2_sq <= limit_sq then
+      local base = (l - tlm) * CHUNK_CELLS + 1
+      for k = kmin, kmax do
+        local dx2 = px2 - (4 * k + 2)
+        if dx2 * dx2 + dy2_sq <= limit_sq then
+          local idx = base + (k - tkm)
+          cells[idx] = (cells[idx] or 0) + strength
+        end
+      end
+    end
+  end
+end
+
+local function apply_support_delta(sr, px2, py2, radius, delta)
+  if delta == 0 then return end
+  local limit = 2 * radius
+  local limit_sq = limit * limit
+  local kmin = math.ceil((px2 - limit - 2) / 4)
+  local kmax = math.floor((px2 + limit - 2) / 4)
+  local lmin = math.ceil((py2 - limit - 2) / 4)
+  local lmax = math.floor((py2 + limit - 2) / 4)
+  for l = lmin, lmax do
+    local dy2 = py2 - (4 * l + 2)
+    local dy2_sq = dy2 * dy2
+    if dy2_sq <= limit_sq then
+      local cy = 2 * l
+      local ccy = math.floor(cy / RUNTIME_CHUNK)
+      for k = kmin, kmax do
+        local dx2 = px2 - (4 * k + 2)
+        if dx2 * dx2 + dy2_sq <= limit_sq then
+          local cx = 2 * k
+          local ccx = math.floor(cx / RUNTIME_CHUNK)
+          local row = sr.chunks[ccx]
+          local chunk = row and row[ccy]
+          if chunk and chunk.cells_ready then
+            local idx = ((cy - ccy * RUNTIME_CHUNK) / 2) * CHUNK_CELLS
+              + ((cx - ccx * RUNTIME_CHUNK) / 2) + 1
+            chunk.cells[idx] = (chunk.cells[idx] or 0) + delta
+          end
+        end
+      end
+    end
+  end
+end
+
+local function scan_chunk_supports(sr, surface, cx, cy)
+  local chunk = get_chunk(sr, cx, cy, true)
+  if chunk.support_ready then return chunk end
+  chunk.support_ready = true
+  local left, top = cx * RUNTIME_CHUNK, cy * RUNTIME_CHUNK
+  local entities = surface.find_entities_filtered {
+    area = { { left - 1, top - 1 }, { left + RUNTIME_CHUNK + 1, top + RUNTIME_CHUNK + 1 } },
+  }
+  for _, entity in ipairs(entities) do
+    if entity.valid then
+      local ex, ey = entity.position.x, entity.position.y
+      if math.floor(ex / RUNTIME_CHUNK) == cx and math.floor(ey / RUNTIME_CHUNK) == cy then
+        local spec = support_for(entity)
+        if spec then
+          if spec.tree then
+            local key = support_entity_key(entity)
+            add_tree_record(chunk, key, math.floor(ex), math.floor(ey))
+          else
+            local key = support_entity_key(entity)
+            if not chunk.supports[key] then
+              chunk.supports[key] = {
+                name = entity.name,
+                px2 = math.floor(ex * 2 + 0.5), py2 = math.floor(ey * 2 + 0.5),
+                radius = spec.radius or C.BASE_RADIUS, strength = spec.strength_centi or 0,
+              }
+            end
+          end
+        end
+      end
+    end
+  end
+  return chunk
+end
+
+local function build_chunk_cells(sr, surface, cx, cy)
+  local chunk = scan_chunk_supports(sr, surface, cx, cy)
+  if chunk.cells_ready then return chunk end
+  for ny = cy - 1, cy + 1 do
+    for nx = cx - 1, cx + 1 do
+      if nx ~= cx or ny ~= cy then scan_chunk_supports(sr, surface, nx, ny) end
+    end
+  end
+  local cells = {}
+  chunk.cells = cells
+  chunk.cells_ready = true
+  for ny = cy - 1, cy + 1 do
+    for nx = cx - 1, cx + 1 do
+      local row = sr.chunks[nx]
+      local src = row and row[ny]
+      if src then
+        for _, rec in pairs(src.supports) do
+          add_support_to_chunk_cells(cells, cx, cy, rec.px2, rec.py2, rec.radius, rec.strength)
+        end
+        for _, group in pairs(src.tree_groups) do
+          add_support_to_chunk_cells(cells, cx, cy, group.px2, group.py2, group.radius, group.strength)
+        end
+      end
+    end
+  end
+  return chunk
+end
+
+local function cached_support_centi(state, surface, cell_x, cell_y)
+  local sr = surface_runtime(state, surface)
+  local cx, cy = math.floor(cell_x / RUNTIME_CHUNK), math.floor(cell_y / RUNTIME_CHUNK)
+  local chunk = get_chunk(sr, cx, cy, false)
+  if not chunk or not chunk.cells_ready then
+    chunk = build_chunk_cells(sr, surface, cx, cy)
+  end
+  local idx = ((cell_y - cy * RUNTIME_CHUNK) / 2) * CHUNK_CELLS
+    + ((cell_x - cx * RUNTIME_CHUNK) / 2) + 1
+  return chunk.cells[idx] or 0
+end
+
+local function legacy_support_centi(surface, cell_x, cell_y)
+  local scan = C.MAX_SUPPORT_RADIUS
+  local entities = surface.find_entities_filtered {
+    area = {
+      { cell_x - scan - 1, cell_y - scan - 1 },
+      { cell_x + scan + 2, cell_y + scan + 2 },
+    },
+  }
+  local support_centi = 0
+  local trees = {}
+  for _, entity in ipairs(entities) do
+    local spec = support_for(entity)
+    if spec then
+      if spec.tree then
+        local x, y = math.floor(entity.position.x), math.floor(entity.position.y)
+        local key = State.tile_key(x, y)
+        local group = trees[key]
+        if not group then
+          group = { x = x, y = y, count = 0 }
+          trees[key] = group
+        end
+        group.count = group.count + 1
+      else
+        local support = {
+          x = math.floor(entity.position.x), y = math.floor(entity.position.y),
+          px = entity.position.x, py = entity.position.y,
+          strength_centi = spec.strength_centi, radius = spec.radius,
+        }
+        if Stress.support_hits_cell(support, cell_x, cell_y) then
+          support_centi = support_centi + support.strength_centi
+        end
+      end
+    end
+  end
+  for _, group in pairs(trees) do
+    local support = {
+      x = group.x, y = group.y, px = group.x + 0.5, py = group.y + 0.5,
+      radius = C.TREE_RADIUS,
+      strength_centi = math.min(C.TREE_CAP_PER_TILE, group.count * C.TREE_STRENGTH),
+    }
+    if Stress.support_hits_cell(support, cell_x, cell_y) then
+      support_centi = support_centi + support.strength_centi
+    end
+  end
+  return support_centi
+end
+
+local function index_add_entity(surface, entity)
+  if not surface or not surface.valid or not entity or not entity.valid then return end
+  local state = State.active(true)
+  local ss = state and state.surfaces[surface.name]
+  if not ss or Stress.is_exempt(surface.name) then return end
+  local spec = support_for(entity)
+  if not spec then return end
+  local sr = surface_runtime(state, surface)
+  local ex, ey = entity.position.x, entity.position.y
+  local cx, cy = math.floor(ex / RUNTIME_CHUNK), math.floor(ey / RUNTIME_CHUNK)
+  local chunk = get_chunk(sr, cx, cy, false)
+  if not chunk or not chunk.support_ready then return end
+  local px2, py2 = math.floor(ex * 2 + 0.5), math.floor(ey * 2 + 0.5)
+  if spec.tree then
+    local key = support_entity_key(entity)
+    local delta = add_tree_record(chunk, key, math.floor(ex), math.floor(ey))
+    if delta ~= 0 then
+      local idx = tree_tile_index(chunk, math.floor(ex), math.floor(ey))
+      local group = chunk.tree_groups[idx]
+      apply_support_delta(sr, group.px2, group.py2, group.radius, delta)
+    end
+  else
+    local key = support_entity_key(entity)
+    local old = chunk.supports[key]
+    if old then
+      apply_support_delta(sr, old.px2, old.py2, old.radius, -old.strength)
+    end
+    local rec = {
+      name = entity.name,
+      px2 = px2, py2 = py2,
+      radius = spec.radius or C.BASE_RADIUS, strength = spec.strength_centi or 0,
+    }
+    chunk.supports[key] = rec
+    apply_support_delta(sr, px2, py2, rec.radius, rec.strength)
+  end
+end
+
+local function index_remove_at(surface, name, px, py, unit)
+  if not surface or not surface.valid or not name or not px or not py then return end
+  local state = State.active(true)
+  local ss = state and state.surfaces[surface.name]
+  if not ss or Stress.is_exempt(surface.name) then return end
+  local sr = surface_runtime(state, surface)
+  local cx, cy = math.floor(px / RUNTIME_CHUNK), math.floor(py / RUNTIME_CHUNK)
+  local chunk = get_chunk(sr, cx, cy, false)
+  if not chunk or not chunk.support_ready then return end
+  local key = unit or entity_position_key(name, px, py)
+  if tree_names[name] then
+    local delta = remove_tree_by_record(chunk, key)
+    if delta ~= 0 then
+      -- 树组被删或降级时，按该格中心更新受影响单元。
+      local tx, ty = math.floor(px), math.floor(py)
+      apply_support_delta(sr, 2 * tx + 1, 2 * ty + 1, C.TREE_RADIUS, delta)
+    end
+  else
+    local rec = chunk.supports[key]
+    if not rec and not unit then
+      -- 无 unit_number 的调用方只提供名称+位置；若实体实际有 unit_number，按名称+精确位置回退查找。
+      local px2, py2 = math.floor(px * 2 + 0.5), math.floor(py * 2 + 0.5)
+      for record_key, candidate in pairs(chunk.supports) do
+        if candidate.name == name and candidate.px2 == px2 and candidate.py2 == py2 then
+          rec, key = candidate, record_key
+          break
+        end
+      end
+    end
+    if rec then
+      chunk.supports[key] = nil
+      apply_support_delta(sr, rec.px2, rec.py2, rec.radius, -rec.strength)
+    end
+  end
+end
+
+local function index_remove_entity(surface, entity, record)
+  if not surface or not surface.valid then return end
+  local valid_entity = entity and entity.valid
+  local name = valid_entity and entity.name or (record and record.name)
+  if not name then return end
+  local px = valid_entity and entity.position.x or (record and record.px)
+  local py = valid_entity and entity.position.y or (record and record.py)
+  local unit = valid_entity and entity.unit_number or (record and record.unit)
+  index_remove_at(surface, name, px, py, unit)
+end
+
+local function index_refresh_entity(surface, entity)
+  if not surface or not surface.valid or not entity or not entity.valid then return end
+  index_remove_entity(surface, entity)
+  index_add_entity(surface, entity)
+end
+
+Stress.index_add_entity = index_add_entity
+Stress.index_remove_entity = index_remove_entity
+Stress.index_refresh_entity = index_refresh_entity
+Stress.reset_runtime = reset_runtime
+
+--- 开放地板 = 已开、无覆盖物、非虚空且非液体地皮（Rules.LIQUID_TILES：水/湿地/油海/氨海/熔岩等）。
+--- 液体格不贡献开放负载，因此静态液体池体不会让开池凭空触发高应力/塌方，只有干岸计负载。
 local function is_open_tile(ss, surface, x, y)
   if not State.is_opened(ss, x, y) or State.cover_count(ss, x, y) > 0 then return false end
   local tile = surface.get_tile(x, y)
-  return tile.valid and tile.name ~= "out-of-map" and tile.name ~= "lava" and tile.name ~= "lava-hot"
+  return tile.valid and tile.name ~= "out-of-map" and not Rules.LIQUID_TILES[tile.name]
 end
 
 local function cell_exists(ss, surface, cell_x, cell_y)
@@ -231,71 +613,48 @@ function Stress.compute_cell(surface, cell_x, cell_y)
   end
   if not cell_exists(ss, surface, cell_x, cell_y) then return 0, zero end
 
-  local open = {}
-  for y = cell_y - C.BASE_RADIUS, cell_y + C.BASE_RADIUS + 1 do
-    for x = cell_x - C.BASE_RADIUS, cell_x + C.BASE_RADIUS + 1 do
-      if is_open_tile(ss, surface, x, y) then open[#open + 1] = { x = x, y = y } end
+  local open_micro = 0
+  local base = C.BASE_RADIUS
+  local kernel = kernels[base]
+  for y = cell_y - base, cell_y + base + 1 do
+    for x = cell_x - base, cell_x + base + 1 do
+      if is_open_tile(ss, surface, x, y) then
+        local krow = kernel[x - cell_x]
+        local micro = krow and krow[y - cell_y]
+        if micro then open_micro = open_micro + micro end
+      end
     end
   end
 
-  local scan = C.MAX_SUPPORT_RADIUS
-  local entities = surface.find_entities_filtered {
-    area = {
-      { cell_x - scan - 1, cell_y - scan - 1 },
-      { cell_x + scan + 2, cell_y + scan + 2 },
-    },
-  }
-  local supports, trees = {}, {}
-  for _, entity in ipairs(entities) do
-    local spec = support_for(entity)
-    if spec then
-      if spec.tree then
-        local x, y = math.floor(entity.position.x), math.floor(entity.position.y)
-        local key = State.tile_key(x, y)
-        local group = trees[key]
-        if not group then
-          group = { x = x, y = y, count = 0 }
-          trees[key] = group
-        end
-        group.count = group.count + 1
-      else
-        supports[#supports + 1] = {
-          x = math.floor(entity.position.x), y = math.floor(entity.position.y),
-          px = entity.position.x, py = entity.position.y,
-          strength_centi = spec.strength_centi, radius = spec.radius,
-        }
-      end
-    end
+  local support_centi
+  if cell_x % 2 == 0 and cell_y % 2 == 0 then
+    support_centi = cached_support_centi(state, surface, cell_x, cell_y)
+  else
+    support_centi = legacy_support_centi(surface, cell_x, cell_y)
   end
-  for _, group in pairs(trees) do
-    supports[#supports + 1] = {
-      x = group.x, y = group.y, px = group.x + 0.5, py = group.y + 0.5,
-      radius = C.TREE_RADIUS,
-      strength_centi = math.min(C.TREE_CAP_PER_TILE, group.count * C.TREE_STRENGTH),
-    }
-  end
-  local floors, floor_tiles = {}, {}
+
+  local floor_centi = 0
   for dy = 0, 1 do
     for dx = 0, 1 do
-      local x, y = cell_x + dx, cell_y + dy
-      local tile = surface.get_tile(x, y)
+      local tile = surface.get_tile(cell_x + dx, cell_y + dy)
       local centi = tile.valid and C.FLOORS[tile.name]
-      if centi then
-        floors[State.tile_key(x, y)] = centi
-        floor_tiles[#floor_tiles + 1] = { x = x, y = y }
-      end
+      if centi then floor_centi = floor_centi + centi end
     end
   end
-  local score, terms = Stress.compute_geometry({
-    open = open, supports = supports, floors = floors, floor_tiles = floor_tiles,
-  }, cell_x, cell_y)
+  local support_micro = support_centi * C.MICRO
+  local score = Stress.score(open_micro, support_micro, floor_centi)
   if room_stability and room_stability(surface.name, cell_x, cell_y) then
     return 0, {
-      open_micro = terms.open_micro, support_micro = terms.support_micro,
-      support_centi = terms.support_centi, floor_centi = terms.floor_centi, stable = true,
+      open_micro = open_micro, support_micro = support_micro,
+      support_centi = support_centi, floor_centi = floor_centi, stable = true,
     }
   end
-  return score, terms
+  return score, {
+    open_micro = open_micro,
+    support_micro = support_micro,
+    support_centi = support_centi,
+    floor_centi = floor_centi,
+  }
 end
 
 local function cell_job_key(surface_name, x, y)
@@ -388,13 +747,63 @@ function Stress.invalidate(surface, x, y, radius)
   local max_x = 2 * math.floor((x + radius + 1) / 2)
   local min_y = 2 * math.floor((y - radius - 1) / 2)
   local max_y = 2 * math.floor((y + radius + 1) / 2)
+  local index = state.jobs.stress_cells_index
+  local queue = state.jobs.stress_cells
+  local surface_name = surface.name
   for cy = min_y, max_y, 2 do
     for cx = min_x, max_x, 2 do
-      local key = cell_job_key(surface.name, cx, cy)
-      if not state.jobs.stress_cells_index[key] then
-        local job = { run_id = state.run_id, surface_name = surface.name, x = cx, y = cy }
-        state.jobs.stress_cells[#state.jobs.stress_cells + 1] = job
-        state.jobs.stress_cells_index[key] = job
+      local key = cell_job_key(surface_name, cx, cy)
+      if not index[key] then
+        local job = { run_id = state.run_id, surface_name = surface_name, x = cx, y = cy }
+        queue[#queue + 1] = job
+        index[key] = job
+      end
+    end
+  end
+end
+
+--- 合并同一批几何变更的脏单元并集，每个 2×2 单元只构造一次队列键。
+function Stress.invalidate_many(surface, changes)
+  if not changes or #changes == 0 then return end
+  if #changes == 1 then
+    local change = changes[1]
+    return Stress.invalidate(surface, change.x, change.y, change.radius)
+  end
+  local state = State.active(true)
+  if not state or not surface or not surface.valid or not state.surfaces[surface.name] then return end
+  if Stress.is_exempt(surface.name) then return end
+  local seen = {}
+  for _, change in ipairs(changes) do
+    local radius = change.radius or C.BASE_RADIUS
+    local min_x = 2 * math.floor((change.x - radius - 1) / 2)
+    local max_x = 2 * math.floor((change.x + radius + 1) / 2)
+    local min_y = 2 * math.floor((change.y - radius - 1) / 2)
+    local max_y = 2 * math.floor((change.y + radius + 1) / 2)
+    for cy = min_y, max_y, 2 do
+      local row = seen[cy]
+      if not row then
+        row = {}
+        seen[cy] = row
+      end
+      for cx = min_x, max_x, 2 do row[cx] = true end
+    end
+  end
+  local ys = {}
+  for cy in pairs(seen) do ys[#ys + 1] = cy end
+  table.sort(ys)
+  local index = state.jobs.stress_cells_index
+  local queue = state.jobs.stress_cells
+  local surface_name = surface.name
+  for _, cy in ipairs(ys) do
+    local xs = {}
+    for cx in pairs(seen[cy]) do xs[#xs + 1] = cx end
+    table.sort(xs)
+    for _, cx in ipairs(xs) do
+      local key = cell_job_key(surface_name, cx, cy)
+      if not index[key] then
+        local job = { run_id = state.run_id, surface_name = surface_name, x = cx, y = cy }
+        queue[#queue + 1] = job
+        index[key] = job
       end
     end
   end
@@ -443,17 +852,14 @@ local function is_robot(entity)
   if ROBOT_TYPES[entity_type] then return true end
   return type(entity_type) == "string" and entity_type:sub(-6) == "-robot"
 end
-local pool_tiles = {
-  water = true, deepwater = true, ["deepwater-green"] = true,
-  lava = true, ["lava-hot"] = true, ["oil-ocean-shallow"] = true, ["oil-ocean-deep"] = true,
-  ["ammoniacal-ocean"] = true, ["ammoniacal-ocean-2"] = true, ["wetland-green-slime"] = true,
-}
+-- 塌方不填液体格（统一液体集合：水/湿地/油海/氨海/熔岩，含静态池体与动态熔岩）。
+local pool_tiles = Rules.LIQUID_TILES
 
 local function centered_in_tile(entity, x, y)
   return math.floor(entity.position.x) == x and math.floor(entity.position.y) == y
 end
 
-local function fill_tile(state, surface, x, y)
+local function fill_tile(state, surface, x, y, skip_geometry)
   local ss = state.surfaces[surface.name]
   if not State.is_opened(ss, x, y) or State.cover_count(ss, x, y) > 0 then return false end
   local tile = surface.get_tile(x, y)
@@ -478,8 +884,9 @@ local function fill_tile(state, surface, x, y)
       end
     end
   end
-  return Frontier.make_wall(surface, x, y, true)
+  return Frontier.make_wall(surface, x, y, true, skip_geometry)
 end
+Stress.fill_tile = fill_tile
 
 function Stress.spread_offsets(radius)
   local base = radius or C.BASE_RADIUS
@@ -525,13 +932,19 @@ end
 Stress.spread_cells = spread_cells
 
 function Stress.execute_job(state, job)
-  remove_collapse_job(state, job)
-  if job.run_id ~= state.run_id then return "stale" end
+  if job.run_id ~= state.run_id then
+    remove_collapse_job(state, job)
+    return "stale"
+  end
   local surface = game.surfaces[job.surface_name]
   local ss = state.surfaces[job.surface_name]
-  if not surface or not surface.valid or not ss then return "stale" end
+  if not surface or not surface.valid or not ss then
+    remove_collapse_job(state, job)
+    return "stale"
+  end
   local warning_key = State.tile_key(job.x, job.y)
   if Stress.is_exempt(job.surface_name) then
+    remove_collapse_job(state, job)
     clear_warning(ss, warning_key)
     return "exempt"
   end
@@ -539,6 +952,7 @@ function Stress.execute_job(state, job)
   -- 到期以当前几何重判；倒计时内新增支撑可以取消震中。
   local score = Stress.compute_cell(surface, job.x, job.y)
   if score <= C.COLLAPSE_CENTI * C.MICRO then
+    remove_collapse_job(state, job)
     clear_warning(ss, warning_key)
     ss.stats.collapses_held = ss.stats.collapses_held + 1
     float_text(surface, job.x, job.y, "支撑住了", { r = 0.3, g = 0.9, b = 0.3 })
@@ -546,37 +960,107 @@ function Stress.execute_job(state, job)
   end
 
   local cells = spread_cells(state, surface, job)
-  local affected = {}
-  local rocks = 0
-  for _, cell in ipairs(cells) do
-    affected[State.tile_key(cell.x, cell.y)] = true
-    for dy = 0, 1 do
-      for dx = 0, 1 do
-        if fill_tile(state, surface, cell.x + dx, cell.y + dy) then rocks = rocks + 1 end
-      end
-    end
-    clear_warning(ss, State.tile_key(cell.x, cell.y))
+  if #cells == 0 then
+    remove_collapse_job(state, job)
+    clear_warning(ss, warning_key)
+    return "empty"
   end
+  local affected = {}
+  for _, cell in ipairs(cells) do affected[State.tile_key(cell.x, cell.y)] = true end
 
   -- 同一批覆盖到的兄弟倒计时被本次塌方吸收，不重复结算。
   local siblings = {}
   for _, pending in ipairs(state.jobs.collapses) do siblings[#siblings + 1] = pending end
   for _, pending in ipairs(siblings) do
-    if pending.surface_name == job.surface_name and affected[State.tile_key(pending.x, pending.y)] then
+    if pending ~= job and pending.surface_name == job.surface_name
+      and affected[State.tile_key(pending.x, pending.y)] then
       remove_collapse_job(state, pending)
       clear_warning(ss, State.tile_key(pending.x, pending.y))
     end
   end
 
-  if rocks > 0 then
-    ss.stats.collapses = ss.stats.collapses + 1
-    ss.stats.collapse_tiles = ss.stats.collapse_tiles + rocks
-    float_text(surface, job.x, job.y, "塌方", { r = 1, g = 0.15, b = 0.05 })
-    Stress.invalidate(surface, job.x, job.y, C.BASE_RADIUS * 2)
-    return "collapsed", rocks
+  -- 分帧填格：保留塌方任务与倒计时，后续 tick 按预算逐格填墙并统一失效。
+  local tiles = {}
+  for _, cell in ipairs(cells) do
+    for dy = 0, 1 do
+      for dx = 0, 1 do
+        tiles[#tiles + 1] = { x = cell.x + dx, y = cell.y + dy }
+      end
+    end
   end
-  clear_warning(ss, warning_key)
-  return "empty"
+  job.phase = "filling"
+  job.cells = cells
+  job.tiles = tiles
+  job.tile_index = 1
+  job.rocks = 0
+  job.wall_changes = {}
+  return "filling"
+end
+
+local function find_filling_collapse(state)
+  for _, job in ipairs(state.jobs.collapses) do
+    if job.phase == "filling" then return job end
+  end
+  return nil
+end
+
+function Stress.has_pending_collapse_fill()
+  local state = State.active(false)
+  return state ~= nil and find_filling_collapse(state) ~= nil
+end
+
+function Stress.process_collapse_fills(budget)
+  local state = State.active(false)
+  if not state then return 0 end
+  local job = find_filling_collapse(state)
+  if not job then return 0 end
+  if job.run_id ~= state.run_id then
+    remove_collapse_job(state, job)
+    return 0
+  end
+  local surface = game.surfaces[job.surface_name]
+  local ss = state.surfaces[job.surface_name]
+  if not surface or not surface.valid or not ss then
+    remove_collapse_job(state, job)
+    return 0
+  end
+  budget = budget or Rules.COLLAPSE_FILL_BUDGET
+  local processed = 0
+  job.tiles = job.tiles or {}
+  job.wall_changes = job.wall_changes or {}
+  job.cells = job.cells or {}
+  local tiles = job.tiles
+  while budget > 0 and (job.tile_index or 1) <= #tiles do
+    local tile = tiles[job.tile_index]
+    job.tile_index = job.tile_index + 1
+    budget = budget - 1
+    processed = processed + 1
+    if fill_tile(state, surface, tile.x, tile.y, true) then
+      job.rocks = (job.rocks or 0) + 1
+      job.wall_changes[#job.wall_changes + 1] = {
+        x = tile.x, y = tile.y,
+        radius = Rules.STRESS.NATURAL_RADIUS or Rules.STRESS.BASE_RADIUS,
+      }
+    end
+  end
+  if (job.tile_index or 1) > #tiles then
+    for _, cell in ipairs(job.cells or {}) do
+      clear_warning(ss, State.tile_key(cell.x, cell.y))
+    end
+    local rocks = job.rocks or 0
+    if rocks > 0 then
+      ss.stats.collapses = ss.stats.collapses + 1
+      ss.stats.collapse_tiles = ss.stats.collapse_tiles + rocks
+      float_text(surface, job.x, job.y, "塌方", { r = 1, g = 0.15, b = 0.05 })
+      local changes = job.wall_changes or {}
+      changes[#changes + 1] = { x = job.x, y = job.y, radius = C.BASE_RADIUS * 2 }
+      Stress.invalidate_many(surface, changes)
+    else
+      clear_warning(ss, State.tile_key(job.x, job.y))
+    end
+    remove_collapse_job(state, job)
+  end
+  return processed
 end
 
 function Stress.process_collapses()
@@ -584,7 +1068,9 @@ function Stress.process_collapses()
   if not state or #state.jobs.collapses == 0 then return 0 end
   local due = {}
   for _, job in ipairs(state.jobs.collapses) do
-    if job.run_id ~= state.run_id or job.due <= game.tick then due[#due + 1] = job end
+    if job.phase ~= "filling" and (job.run_id ~= state.run_id or job.due <= game.tick) then
+      due[#due + 1] = job
+    end
   end
   table.sort(due, function(a, b)
     if a.due ~= b.due then return a.due < b.due end
@@ -629,6 +1115,12 @@ function Stress.sparse_collapse(surface, center_x, center_y, radius)
 end
 
 function Stress.process()
+  local state = State.active(false)
+  if not state then return end
+  if find_filling_collapse(state) then
+    Stress.process_collapse_fills(Rules.COLLAPSE_FILL_BUDGET)
+    return
+  end
   Stress.process_dirty(C.DIRTY_BUDGET)
   Stress.process_collapses()
 end
@@ -641,6 +1133,8 @@ function Stress.leave(state)
   end
   state.jobs.stress_cells, state.jobs.stress_cells_index = {}, {}
   state.jobs.collapses, state.jobs.collapses_index = {}, {}
+  if runtime and runtime.state == state then reset_runtime() end
+  State.clear_runtime()
 end
 
 function Stress.invalidate_entity(entity)
@@ -651,20 +1145,83 @@ function Stress.invalidate_entity(entity)
   end
 end
 
-local function entity_changed(event)
+local function invalidate_event_entities(event)
   Stress.invalidate_entity(event.entity)
   Stress.invalidate_entity(event.destination)
   Stress.invalidate_entity(event.source)
 end
 
+local function on_entity_added(event)
+  local entity = event.entity
+  if entity and entity.valid then index_add_entity(entity.surface, entity) end
+  local destination = event.destination
+  if destination and destination.valid then index_add_entity(destination.surface, destination) end
+  invalidate_event_entities(event)
+end
+
+local function on_entity_removed(event)
+  local entity = event.entity
+  if entity then
+    if entity.valid then
+      index_remove_entity(entity.surface, entity)
+    else
+      pcall(function()
+        local surface = entity.surface
+        if surface then index_remove_entity(surface, entity) end
+      end)
+    end
+  end
+  local destination = event.destination
+  if destination and destination.valid then index_remove_entity(destination.surface, destination) end
+  local source = event.source
+  if source and source.valid then index_remove_entity(source.surface, source) end
+  invalidate_event_entities(event)
+end
+
+local function on_entity_refreshed(event)
+  local entity = event.entity
+  if entity and entity.valid then index_refresh_entity(entity.surface, entity) end
+  local destination = event.destination
+  if destination and destination.valid then index_refresh_entity(destination.surface, destination) end
+  invalidate_event_entities(event)
+end
+
+local function on_entity_teleported(event)
+  local entity = event.entity
+  if not entity or not entity.valid then return end
+  local old_surface = event.old_surface_index and game.surfaces[event.old_surface_index] or entity.surface
+  local old_position = event.old_position or entity.position
+  -- 先按事件携带的旧表面/旧坐标删除旧记录，再按新位置登记，避免传送后旧位置残留或双计。
+  index_remove_at(old_surface, entity.name, old_position.x, old_position.y, entity.unit_number)
+  index_add_entity(entity.surface, entity)
+  invalidate_event_entities(event)
+end
+
+local function on_entity_cloned(event)
+  local destination = event.destination
+  if destination and destination.valid then index_add_entity(destination.surface, destination) end
+  invalidate_event_entities(event)
+end
+
 for _, name in ipairs({
   "on_built_entity", "on_robot_built_entity", "script_raised_built", "script_raised_revive",
-  "on_player_mined_entity", "on_robot_mined_entity", "on_entity_died", "script_raised_destroy",
-  "on_entity_cloned", "on_entity_settings_pasted",
-  "on_player_rotated_entity", "on_player_flipped_entity",
 }) do
-  if defines.events[name] then Event.add(defines.events[name], entity_changed) end
+  if defines.events[name] then Event.add(defines.events[name], on_entity_added) end
 end
+for _, name in ipairs({
+  "on_player_mined_entity", "on_robot_mined_entity", "on_entity_died", "script_raised_destroy",
+}) do
+  if defines.events[name] then Event.add(defines.events[name], on_entity_removed) end
+end
+for _, name in ipairs({
+  "on_entity_settings_pasted", "on_player_rotated_entity", "on_player_flipped_entity",
+}) do
+  if defines.events[name] then Event.add(defines.events[name], on_entity_refreshed) end
+end
+for _, name in ipairs({ "script_raised_teleported", "on_entity_teleported" }) do
+  if defines.events[name] then Event.add(defines.events[name], on_entity_teleported) end
+end
+if defines.events.on_entity_cloned then Event.add(defines.events.on_entity_cloned, on_entity_cloned) end
 
 local function tiles_changed(event)
   local surface = game.surfaces[event.surface_index]
@@ -680,7 +1237,19 @@ Event.add(defines.events.on_player_mined_tile, tiles_changed)
 Event.add(defines.events.on_robot_mined_tile, tiles_changed)
 
 Frontier.set_geometry_listener(function(surface, x, y, radius)
-  Stress.invalidate(surface, x, y, radius)
+  if type(x) == "table" then
+    Stress.invalidate_many(surface, x)
+  else
+    Stress.invalidate(surface, x, y, radius)
+  end
+end)
+
+Frontier.set_entity_listener(function(surface, entity, added, record)
+  if added then
+    index_add_entity(surface, entity)
+  else
+    index_remove_entity(surface, entity, record)
+  end
 end)
 
 return Stress

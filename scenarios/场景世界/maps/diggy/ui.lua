@@ -114,7 +114,10 @@ function UI.draw_map(body, width, text_width, block)
   block(body, width, text_width, "side_menu_map_icon", "五星洞穴与无限矿",
     "在 Nauvis、Vulcanus、Gleba、Fulgora、Aquilo 五颗真实星球挖开前沿墙体。\n"
       .. "爆炸、火焰、车辆与敌人摧毁也能开格；每格只首开一次。\n"
-      .. "地下没有日照；每颗星各有一处无限矿，出生洞保留保底资源与市场。",
+      .. "地下没有日照；每颗星各有一处无限矿，出生洞保留保底资源与市场。\n"
+      .. "深度 20（冰星 25、祝融 30）后偶尔挖到永久小液体池：Nauvis 湖泊、Gleba 湿地、Fulgora 油海、\n"
+      .. "Aquilo 氨海与 Vulcanus 熔岩取液池，干岸可放海上泵抽取；Gleba 有成片天然玉玛果/果冻茎土\n"
+      .. "（出生洞东西各有保底土斑）可直接用农业塔种植，Aquilo 另有氟泉与原油。",
     T.color.header_online, false, "sf_map_diggy_planets")
   block(body, width, text_width, "item/stone-wall", "支撑、9×9 应力与塌方",
     "石墙、四种电线杆、门、市场、核反应堆与自然岩柱提供圆形硬支撑，石砖与混凝土地坪辅助。\n"
@@ -124,7 +127,8 @@ function UI.draw_map(body, width, text_width, block)
     T.color.header_built, false, "sf_map_diggy_support")
   block(body, width, text_width, "fluid/lava", "Vulcanus：熔岩与撼地虫",
     "祝融熔岩池先预警 3 秒，再每 30 tick 扩散 8～12 格；墙、门、水与岩石可阻挡。\n"
-      .. "停止后 10 分钟冷却，逆序恢复地板并返还 50% 原矿；禁止用泵抽熔岩。\n"
+      .. "停止后 10 分钟冷却，逆序恢复地板并返还 50% 原矿；动态熔岩池旁禁止用泵抽熔岩，\n"
+      .. "深度 30 后的小片静态熔岩取液池永久可抽 lava（干岸可放海上泵）。\n"
       .. "深度 64 后空间足够会唤醒撼地虫，固定 3×3 领地；\n"
       .. "可用 programmable-speaker 作为震源引导它啃岩，注意会摧毁支撑。",
     T.color.header_kills, false, "sf_map_diggy_vulcanus")

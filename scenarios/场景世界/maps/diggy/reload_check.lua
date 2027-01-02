@@ -11,6 +11,7 @@ local Frontier = require("maps.diggy.frontier")
 local Stress = require("maps.diggy.stress")
 local Caverns = require("maps.diggy.caverns")
 local Lava = require("maps.diggy.lava")
+local LiquidPools = require("maps.diggy.liquid_pools")
 local Demolishers = require("maps.diggy.demolishers")
 local Victory = require("maps.diggy.victory")
 local function loaded(name)
@@ -155,7 +156,7 @@ end
 
 local function snapshot_jobs(state)
   local out = {}
-  for _, field in ipairs({ "digs", "restores", "stress_cells", "collapses", "room_collapses", "rumbles", "lava" }) do
+  for _, field in ipairs({ "digs", "carves", "restores", "stress_cells", "collapses", "room_collapses", "rumbles", "lava" }) do
     local rows = {}
     for _, job in ipairs(state.jobs[field] or {}) do rows[#rows + 1] = canonical(job) end
     table.sort(rows)
@@ -240,6 +241,26 @@ local function snapshot_demolishers(state)
   }
 end
 
+local function snapshot_liquids(state)
+  local pools = {}
+  for id, pool in pairs(state.liquids and state.liquids.pools or {}) do
+    local tiles = {}
+    for key, tile in pairs(pool.tiles or {}) do tiles[#tiles + 1] = key .. "=" .. tostring(tile) end
+    table.sort(tiles)
+    pools[#pools + 1] = table.concat({
+      tostring(id), tostring(pool.surface_name), tostring(pool.x), tostring(pool.y),
+      tostring(pool.tile), tostring(pool.created_tick), tostring(#tiles),
+      hash_string(table.concat(tiles, ";")),
+    }, ":")
+  end
+  table.sort(pools)
+  return {
+    next_id = (state.liquids and state.liquids.next_id) or 0,
+    pool_count = #pools,
+    pools = table.concat(pools, "|"),
+  }
+end
+
 local function snapshot_state(state)
   local surfaces = {}
   for _, name in ipairs(Rules.PLANET_ORDER) do surfaces[name] = snapshot_surface(state, name) end
@@ -253,6 +274,7 @@ local function snapshot_state(state)
     jobs = snapshot_jobs(state),
     victory = snapshot_victory(state),
     lava = snapshot_lava(state),
+    liquids = snapshot_liquids(state),
     demolishers = snapshot_demolishers(state),
     noise_last_scan = state.noise.last_scan or 0,
   }
@@ -331,6 +353,31 @@ local function build_prepared_state()
   open_rect_zone(state, vulcanus, 110, 133, 300, 323)
   local pool = assert(Lava.start_pool(state, vulcanus, 121, 311), "重载测试熔岩池启动失败")
   assert(pool.active and pool.expanding and #pool.order >= 9, "重载测试熔岩池初始状态错误")
+  -- 静态熔岩取液池 + 干岸 offshore-pump：验证快照与重载后泵豁免仍生效。
+  local static_pool = LiquidPools.start_pool(state, vulcanus, 420, 420)
+  if not static_pool then
+    for r = 1, 80 do
+      for dx = -r, r do
+        for _, dy in ipairs({ -r, r }) do
+          if not static_pool then static_pool = LiquidPools.start_pool(state, vulcanus, 420 + dx, 420 + dy) end
+          if not static_pool then static_pool = LiquidPools.start_pool(state, vulcanus, 420 + dy, 420 + dx) end
+        end
+      end
+    end
+  end
+  assert(static_pool and static_pool.tile == "lava", "重载测试静态熔岩取液池创建失败")
+  local pump_spot = LiquidPools.PUMP_SPOTS[1] -- N 岸 (0,-3) 朝 S
+  local sp_x, sp_y = static_pool.x + pump_spot.dx, static_pool.y + pump_spot.dy
+  local static_pump = assert(vulcanus.create_entity {
+    name = "offshore-pump", position = { x = sp_x + 0.5, y = sp_y + 0.5 },
+    direction = pump_spot.direction, force = game.forces.player, raise_built = false,
+  }, "静态池干岸泵创建失败")
+  assert(Lava.is_pump_banned(vulcanus, static_pump, state) == false, "静态池干岸泵被判禁")
+
+  local liquid_probe = {
+    pool_id = static_pool.id, surface_name = "vulcanus", tile = "lava",
+    pump_position = { x = sp_x + 0.5, y = sp_y + 0.5 },
+  }
   local lava_probe = {
     surface_name = "vulcanus", pool_id = pool.id, order_before = #pool.order,
     tiles_before = #pool.tiles, waves_before = vss.stats.lava_waves,
@@ -371,6 +418,7 @@ local function build_prepared_state()
   State.assert_valid(state)
   storage[EXPECTED_KEY] = snapshot_state(state)
   storage[PROBE_KEY] = {
+    liquids = liquid_probe,
     dig = dig_probe, collapse = collapse_probe, lava = lava_probe,
     demolisher = demolisher_probe, victory = victory_probe,
     room_ids = { nest.id, oasis.id },
@@ -484,7 +532,18 @@ local function verify_entities(state)
       home_count = home_count + 1
     end
   end
-  return cover_count, guard_count, pool_count, home_count
+  local static_pools = 0
+  for _, pool in pairs(state.liquids and state.liquids.pools or {}) do
+    local surface = game.surfaces[pool.surface_name]
+    assert(surface and surface.valid, "重载后静态池表面缺失")
+    for key, tile_name in pairs(pool.tiles or {}) do
+      local x, y = split_key(key)
+      local tile = surface.get_tile(x, y)
+      assert(tile.valid and tile.name == tile_name, "重载后静态液体池地皮丢失：" .. tostring(key))
+    end
+    static_pools = static_pools + 1
+  end
+  return cover_count, guard_count, pool_count, home_count, static_pools
 end
 
 local function verify_before_main_tick()
@@ -514,9 +573,9 @@ local function verify_before_main_tick()
       end
     end
     assert(wall_rows == 1, "重载后出生市场石墙项缺失或重复：" .. wall_rows)
-    local covers, guards, pools, homes = verify_entities(state)
-    logf(string.format("load-snapshot ok opened_nauvis=%d covers=%d rooms=%d guards=%d lava_pools=%d homes=%d",
-      current.surfaces.nauvis.opened_count, covers, #state.rooms, guards, pools, homes))
+    local covers, guards, pools, homes, static_pools = verify_entities(state)
+    logf(string.format("load-snapshot ok opened_nauvis=%d covers=%d rooms=%d guards=%d lava_pools=%d homes=%d static_pools=%d",
+      current.surfaces.nauvis.opened_count, covers, #state.rooms, guards, pools, homes, static_pools))
     return true
   end, debug.traceback)
   onload_result = { ok = ok, err = result }
@@ -562,6 +621,26 @@ local function verify_tick_handler()
       Frontier.flush()
       assert(ss.stats.first_opens == probe.dig.first_opens_before + 1, "重载后重挖重复计首开")
       logf("dig reload queued-once ok")
+      -- 静态熔岩取液池：重载后干岸泵仍豁免，forbid_pumps 不移除；相邻非静态熔岩仍禁。
+      local lprobe = assert(probe.liquids, "缺少静态池探头")
+      local vsurf = game.surfaces[lprobe.surface_name]
+      local pump
+      for _, e in ipairs(vsurf.find_entities_filtered {
+        name = "offshore-pump", area = { { lprobe.pump_position.x - 1, lprobe.pump_position.y - 1 }, { lprobe.pump_position.x + 1, lprobe.pump_position.y + 1 } },
+      }) do pump = e end
+      assert(pump and pump.valid, "重载后静态池干岸泵丢失（可能被误删）")
+      assert(Lava.is_pump_banned(vsurf, pump, state) == false, "重载后静态池干岸泵仍被判禁")
+      assert(Lava.reject_pump(state, vsurf, pump) == false, "重载后 reject_pump 误拒静态池泵")
+      Lava.forbid_pumps(state, vsurf)
+      assert(pump.valid, "重载后 forbid_pumps 误删静态池泵")
+      assert(Lava.adjacent_to_lava(vsurf, pump.position, state) == false, "静态池泵周围仍被判为邻接动态熔岩")
+      local dynamic_pool = state.lava.pools[probe.lava.pool_id]
+      assert(dynamic_pool and dynamic_pool.x, "重载后动态熔岩池记录丢失")
+      assert(Lava.adjacent_to_lava(vsurf, { x = dynamic_pool.x + 0.5, y = dynamic_pool.y + 1.5 }, state) == true,
+        "重载后动态熔岩邻接格不再被判禁")
+      State.normalize(state)
+      State.assert_valid(state)
+      logf("liquids reload ok：静态池格与泵豁免/forbid_pumps 保留、动态熔岩邻接仍禁")
       verify_ready_ticks = 1
       return
     end

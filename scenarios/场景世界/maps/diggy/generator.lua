@@ -61,6 +61,21 @@ end
 function Generator.floor_tile(state, surface_name, x, y)
   local floors = Rules.THEMES[surface_name].floors
   local count = #floors
+  -- 句芒：出生洞东西保底土斑优先，再用两条独立低频值噪声成片生成天然土；
+  -- 同时过阈值取较大者（不重叠），未过阈值回退 4 种 midland/lowland 地皮。其它星球不变。
+  if surface_name == "gleba" then
+    local soil = Rules.GLEBA_SOIL
+    for _, starter in ipairs(soil.STARTERS or {}) do
+      local dx, dy = x - starter.x, y - starter.y
+      if dx * dx + dy * dy <= starter.radius * starter.radius then return starter.name end
+    end
+    local yumako = Hash.noise2(state.seed, surface_name, x, y, soil.noise_scale, "soil-yumako")
+    local jellynut = Hash.noise2(state.seed, surface_name, x, y, soil.noise_scale, "soil-jellynut")
+    if yumako >= soil.yumako_threshold or jellynut >= soil.jellynut_threshold then
+      if yumako >= jellynut then return "natural-yumako-soil" end
+      return "natural-jellynut-soil"
+    end
+  end
   if count <= 1 then return floors[1] end
   -- 低频值噪声成片选地板变体（同一片区域同一色调），避免逐格随机导致棋盘格。
   local value = Hash.noise2(state.seed, surface_name, x, y, Rules.FLOOR_PATCH_SCALE, "floor")

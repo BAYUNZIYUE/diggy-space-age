@@ -5,6 +5,8 @@ Rules.ID = "diggy"
 Rules.VERSION = 1
 Rules.CHUNK_SIZE = 32
 Rules.DIG_BUDGET = 128
+Rules.CARVE_BUDGET = 16
+Rules.COLLAPSE_FILL_BUDGET = 4
 Rules.SPAWN_RADIUS = { nauvis = 12, vulcanus = 10, gleba = 10, fulgora = 10, aquilo = 10 }
 Rules.PLANET_ORDER = { "nauvis", "vulcanus", "gleba", "fulgora", "aquilo" }
 Rules.ALIEN_RESOURCE_SCALE = { frequency = 0.17, size = 0.17, richness = 0.17 }
@@ -70,6 +72,62 @@ Rules.STRESS = {
 
 -- 地板变体成片选择的低频值噪声尺度（格）；避免逐格随机抽变体出现棋盘格。
 Rules.FLOOR_PATCH_SCALE = 14
+
+-- 句芒天然土：两条独立低频值噪声流分别成片生成 natural-yumako-soil / natural-jellynut-soil，
+-- 让原版农业塔可直接种植；同时过阈值取较大者，未过阈值回退 THEMES.gleba.floors。
+-- 阈值按 24 个种子 128×128 离线采样标定：每种土约占 2%～15%（均值约 8.5%），
+-- 128×128 内至少 2～3 个 ≥25 格连通块、最大块 ≥124 格。
+-- STARTERS 为出生洞东西两侧的保底土斑（圆内直接返回对应土，半径 3 = 7×7 圆 29 格）。
+Rules.GLEBA_SOIL = {
+  noise_scale = 20,
+  yumako_threshold = 0.80,
+  jellynut_threshold = 0.80,
+  STARTERS = {
+    { name = "natural-yumako-soil", x = 15, y = 0, radius = 3 },
+    { name = "natural-jellynut-soil", x = -15, y = 0, radius = 3 },
+  },
+}
+
+-- 统一液体地皮集合：Factorio 2.1.28 全部 25 个带 fluid 的地皮（base + space-age）。
+-- 应力不计开放负载、塌方不填格、动态熔岩不流入、救援不落点、撼地虫不计开放面积；静态液体池写入的地皮均在此集合内。
+Rules.LIQUID_TILES = {
+  water = true, ["water-green"] = true, ["water-mud"] = true, ["water-shallow"] = true,
+  deepwater = true, ["deepwater-green"] = true,
+  ["wetland-green-slime"] = true, ["wetland-light-green-slime"] = true, ["wetland-yumako"] = true,
+  ["wetland-jellynut"] = true, ["wetland-dead-skin"] = true, ["wetland-light-dead-skin"] = true,
+  ["wetland-blue-slime"] = true, ["wetland-pink-tentacle"] = true, ["wetland-red-tentacle"] = true,
+  ["gleba-deep-lake"] = true,
+  ["oil-ocean-shallow"] = true, ["oil-ocean-shallow-2"] = true,
+  ["oil-ocean-deep"] = true, ["oil-ocean-deep-2"] = true,
+  ["ammoniacal-ocean"] = true, ["ammoniacal-ocean-2"] = true, ["brash-ice"] = true,
+  lava = true, ["lava-hot"] = true,
+}
+
+-- §2.9 静态液体取液池：首开钩子用独立 Hash 流抽签，开一个小腔室并写入 21 格永久液体地块。
+-- 池体 = {dx²+dy² ≤ 5}（21 格，含完整 3×3 中心），可被 offshore-pump 抽取对应流体；
+-- Nauvis chance=0.001 高于设计的 0.0004：Nauvis 普通矿多，21 格池体预检通过率仅约一成，调后实测密度接近设计意图。
+-- 四星池补齐原版缺失的湖泊/湿地/油海/氨海，Vulcanus 条目为静态熔岩取液池（永久、不扩散、不冷却，
+-- 干岸允许 offshore-pump 抽 lava；动态熔岩池的泵禁令保持不变）。静态池无任务、无扩散、无冷却。
+Rules.LIQUID_POOLS = {
+  nauvis = { tile = "water", min_depth = 20, chance = 0.001, spacing = 16 },
+  gleba = { tile = "wetland-green-slime", min_depth = 20, chance = 0.0005, spacing = 14 },
+  fulgora = { tile = "oil-ocean-shallow", min_depth = 20, chance = 0.0005, spacing = 14 },
+  aquilo = { tile = "ammoniacal-ocean", min_depth = 25, chance = 0.0005, spacing = 14 },
+  vulcanus = { tile = "lava", min_depth = 30, chance = 0.0008, spacing = 24 },
+}
+Rules.LIQUID_POOL = {
+  BODY_RADIUS2 = 5, -- 21 格
+  CHAMBER_RADIUS2 = 9, -- 29 格圆腔室，池体外 8 格干岸
+  -- 四个主方向干岸泵位 (0,±3)/(±3,0) 各向外延伸的干岸码头：宽 2×PIER_HALF_WIDTH+1、长 PIER_LENGTH。
+  -- offshore-pump 碰撞箱宽 1.2 格；两侧/后方紧邻的前沿覆盖物会挡住真实放置（big-rock 碰撞半宽 1、
+  -- huge-rock 1.5、lithium-iceberg-huge 达 1.85），另需避开前沿 fulgurite 墙 created_effect 散落的小石。
+  -- 码头让出两侧与后方干地、配合 start_pool 的非覆盖物碎石清理后，实测五池四个主方向均 4/4 可放泵。
+  -- 腔室总格数因此为 29 圆腔 + 4×14 码头 = 85 格（比设计原估的 29 格多，详见 README/HANDOVER 说明）。
+  PIER_HALF_WIDTH = 2,
+  PIER_LENGTH = 3,
+  -- Vulcanus 静态熔岩池与动态熔岩池中心的最小间距（沿用 Lava.active_pool_near 的 12 格）。
+  LAVA_CLEARANCE = 12,
+}
 
 Rules.THEMES = {
   nauvis = {
@@ -147,7 +205,13 @@ Rules.SPECIALS = {
     { name = "yumako-tree" }, { name = "jellystem" },
   },
   fulgora = { { name = "fulgoran-ruin-vault", min_depth = 25 } },
-  aquilo = { { name = "lithium-iceberg-big" }, { name = "lithium-brine", min_depth = 80, amount = 50000 } },
+  -- 带 extra_chance 的条目走独立抽签流（见 Resources.special_plan）：不改变无 extra_chance 旧条目的
+  -- SPECIAL_CHANCE 抽取结果与密度；只在旧条目未命中时按条目顺序再抽。
+  aquilo = {
+    { name = "lithium-iceberg-big" }, { name = "lithium-brine", min_depth = 80, amount = 50000 },
+    { name = "fluorine-vent", min_depth = 30, amount = 100000, extra_chance = 0.0006 },
+    { name = "crude-oil", min_depth = 30, amount = 300000, extra_chance = 0.0008 },
+  },
 }
 
 Rules.INFINITE = {

@@ -185,15 +185,23 @@ local function register_room(state, surface, room)
 
   if room.kind == "oasis" then
     -- 绿洲永久稳定；3×3 小水池与两条鱼作为安全房地标。
-    local tiles = {}
+    -- 已是液体地皮的格（静态液体池：油海/氨海/熔岩取液池、动态熔岩等）保持原样，不用水覆盖。
+    local tiles, water_tiles = {}, 0
     for dy = -1, 1 do
       for dx = -1, 1 do
-        tiles[#tiles + 1] = { name = "water", position = { x = room.x + dx, y = room.y + dy } }
+        local tx, ty = room.x + dx, room.y + dy
+        local tile = surface.get_tile(tx, ty)
+        if not (tile and tile.valid and Rules.LIQUID_TILES[tile.name]) then
+          tiles[#tiles + 1] = { name = "water", position = { x = tx, y = ty } }
+          water_tiles = water_tiles + 1
+        end
       end
     end
-    surface.set_tiles(tiles, true, false)
-    surface.create_entity { name = "fish", position = { x = room.x - 0.5, y = room.y + 0.5 }, force = "neutral" }
-    surface.create_entity { name = "fish", position = { x = room.x + 1.5, y = room.y - 0.5 }, force = "neutral" }
+    if #tiles > 0 then surface.set_tiles(tiles, true, false) end
+    if water_tiles == 9 then
+      surface.create_entity { name = "fish", position = { x = room.x - 0.5, y = room.y + 0.5 }, force = "neutral" }
+      surface.create_entity { name = "fish", position = { x = room.x + 1.5, y = room.y - 0.5 }, force = "neutral" }
+    end
     return record
   end
 
@@ -228,22 +236,21 @@ end
 function Caverns.create_room(state, surface, x, y, radius, kind, carve)
   local room = { x = x, y = y, radius = radius, kind = kind }
   if carve then
+    local coords = {}
     for dy = -radius, radius do
       for dx = -radius, radius do
         if dx * dx + dy * dy <= radius * radius then
-          Frontier.open_carved_tile(state, surface, x + dx, y + dy)
+          coords[#coords + 1] = { x = x + dx, y = y + dy }
         end
       end
     end
+    Frontier.open_carved_tiles(state, surface, coords)
   end
   return register_room(state, surface, room)
 end
 
 function Caverns.apply_serpent(state, surface, plan)
-  local carved = 0
-  for _, tile in ipairs(plan.tiles) do
-    if Frontier.open_carved_tile(state, surface, tile.x, tile.y) then carved = carved + 1 end
-  end
+  local carved = Frontier.open_carved_tiles(state, surface, plan.tiles)
   if carved == 0 then return 0, nil end
   local ss = state.surfaces[surface.name]
   ss.stats.serpent_caves = ss.stats.serpent_caves + 1
@@ -258,7 +265,12 @@ function Caverns.on_first_open(state, surface, x, y)
   local chest_plan = Caverns.chest_plan(state, surface.name, x, y)
   if chest_plan then Caverns.spawn_chest(state, surface, x, y, chest_plan) end
   local serpent = Caverns.serpent_plan(state, surface.name, x, y)
-  if serpent then Caverns.apply_serpent(state, surface, serpent) end
+  if serpent then
+    Frontier.enqueue_carve_task(state, surface, x, y, serpent)
+    -- Vulcanus 后续 Lava/Demolishers 钩子依赖开凿后的 opened 区域，延迟到开凿完成再按原顺序触发。
+    if surface.name == "vulcanus" then return "defer_rest" end
+    return "defer_frontier"
+  end
 end
 
 function Caverns.room_is_stable(surface_name, cell_x, cell_y)
@@ -362,6 +374,13 @@ end
 
 function Caverns.leave(state)
   -- 渲染与守卫实体由框架清图；这里只确认无脚本侧待办需保留。
+  if state and state.jobs and state.jobs.carves then
+    state.jobs.carves, state.jobs.carves_index = {}, {}
+  end
 end
+
+Frontier.set_carve_complete_listener(function(state, surface, task)
+  if task and task.room then register_room(state, surface, task.room) end
+end)
 
 return Caverns

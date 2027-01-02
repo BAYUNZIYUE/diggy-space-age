@@ -7,6 +7,8 @@ local State = {}
 -- opened 按 chunk 缓存 32×32 布尔数组；covers 按 (x,y) 缓存覆盖数量。
 local opened_cache = {}
 local cover_cache = {}
+-- 静态液体池统计字段：旧存档可能缺失，由 State.normalize 在允许写 storage 的时机补 0。
+local LIQUID_STATS = { "liquid_pools_created", "liquid_tiles_created" }
 
 local function reset_runtime_caches()
   opened_cache = {}
@@ -70,8 +72,32 @@ local function new_surface(name)
       pump_rejections = 0,
       demolisher_warnings = 0,
       demolishers_awakened = 0,
+      liquid_pools_created = 0,
+      liquid_tiles_created = 0,
     },
   }
+end
+
+--- 补齐旧存档缺失的可选字段（静态液体池 state.liquids 与两项统计）。只能在 tick/事件等允许写 storage
+--- 的时机调用（主循环每 tick 在 state.liquids==nil 时调用一次）：Factorio 2.1.28 在 on_load 修改 storage
+--- 会报「Detected modifications to the 'storage' table」不可恢复错误，因此 State.rebind 不补这些字段。
+--- 幂等；新周目由 State.new 直接创建，调用后零写入。
+function State.normalize(state)
+  if not state then return false end
+  local changed = false
+  if state.liquids == nil then state.liquids = { pools = {}, next_id = 0 }; changed = true end
+  if state.liquids.pools == nil then state.liquids.pools = {}; changed = true end
+  if state.liquids.next_id == nil then state.liquids.next_id = 0; changed = true end
+  for _, name in ipairs(Rules.PLANET_ORDER) do
+    local ss = state.surfaces and state.surfaces[name]
+    local stats = ss and ss.stats
+    if stats then
+      for _, field in ipairs(LIQUID_STATS) do
+        if stats[field] == nil then stats[field] = 0; changed = true end
+      end
+    end
+  end
+  return changed
 end
 
 function State.new(run, seed)
@@ -82,6 +108,7 @@ function State.new(run, seed)
     surfaces = {},
     jobs = {
       digs = {}, digs_index = {}, restores = {},
+      carves = {}, carves_index = {},
       stress_cells = {}, stress_cells_index = {}, collapses = {}, collapses_index = {},
       room_collapses = {}, room_collapses_index = {},
       rumbles = {}, rumbles_index = {},
@@ -90,6 +117,8 @@ function State.new(run, seed)
     focus = {}, -- 后续主星选择的预留命名空间；当前不实现选择或任何加成。
     rooms = {},
     lava = { pools = {}, next_id = 0, last_pump_scan = 0 },
+    -- 静态液体池（Nauvis 湖泊/Gleba 湿地/Fulgora 油海/Aquilo 氨海/Vulcanus 熔岩取液池）；旧存档缺省由 State.normalize 补。
+    liquids = { pools = {}, next_id = 0 },
     demolishers = { entries = {}, next_id = 0, last_awaken = {}, last_guidance = -1 },
     noise = { last_scan = 0, by_surface = {} },
     victory = { last = {}, achieved = false, ready = false, anomalies = 0, last_tick = -1 },
@@ -228,6 +257,8 @@ end
 function State.rebind(state)
   if not state then return false end
   -- 只在字段确实缺失时补齐；on_load 严格检查 storage 不被改写，已规范化状态必须零写入。
+  -- 注意：引擎在 on_load 期间检测到 storage 变化会直接报不可恢复错误（2.1.28 实测），
+  -- 因此旧存档可能缺失的新字段（state.liquids、liquid_* 统计）不在这里补，由 State.normalize 在首个 tick 补。
   if state.jobs == nil then state.jobs = {} end
   for _, field in ipairs({ "digs", "stress_cells", "collapses", "room_collapses", "rumbles", "lava" }) do
     if state.jobs[field] == nil then state.jobs[field] = {} end
@@ -365,7 +396,28 @@ function State.assert_valid(state)
       "demolishers_awakened" }) do
       assert(type(s.stats[field]) == "number", "Diggy 统计字段错误：" .. name .. ":" .. field)
     end
+    -- 静态液体池统计：旧存档在首个 tick 规范化前允许缺失，存在时必须是数字。
+    for _, field in ipairs(LIQUID_STATS) do
+      assert(s.stats[field] == nil or type(s.stats[field]) == "number", "Diggy 液体池统计字段错误：" .. name .. ":" .. field)
+    end
     assert(type(s.stress.warnings) == "table", "Diggy 应力告警表错误：" .. name)
+  end
+  -- 静态液体池：旧存档允许为 nil（State.normalize 在首个 tick 补齐）；存在时逐池校验。
+  if state.liquids ~= nil then
+    assert(type(state.liquids) == "table" and type(state.liquids.pools) == "table"
+      and type(state.liquids.next_id) == "number" and state.liquids.next_id >= 0, "Diggy 液体池状态错误")
+    for id, pool in pairs(state.liquids.pools) do
+      assert(type(id) == "number" and pool.id == id and id <= state.liquids.next_id, "Diggy 液体池索引错误")
+      assert(type(pool.surface_name) == "string" and Rules.LIQUID_POOLS[pool.surface_name] ~= nil
+        and pool.tile == Rules.LIQUID_POOLS[pool.surface_name].tile, "Diggy 液体池星球/地皮错误：" .. tostring(id))
+      assert(type(pool.x) == "number" and type(pool.y) == "number" and type(pool.created_tick) == "number",
+        "Diggy 液体池字段错误：" .. tostring(id))
+      assert(type(pool.tiles) == "table" and next(pool.tiles) ~= nil, "Diggy 液体池格表为空：" .. tostring(id))
+      for key, tile in pairs(pool.tiles) do
+        assert(type(key) == "string" and key:match("^%-?%d+,%-?%d+$") and tile == pool.tile
+          and Rules.LIQUID_TILES[tile] == true, "Diggy 液体池格记录错误：" .. tostring(id) .. ":" .. tostring(key))
+      end
+    end
   end
   assert(type(state.lava) == "table" and type(state.lava.pools) == "table", "Diggy 熔岩状态错误")
   for id, pool in pairs(state.lava.pools) do
@@ -392,6 +444,18 @@ function State.assert_valid(state)
   local function tile_job_key(job) return job.surface_name .. ":" .. State.tile_key(job.x, job.y) end
   local function cell_job_key(job) return job.surface_name .. ":" .. State.tile_key(job.x, job.y) end
   assert_queue_index(state, "digs", tile_job_key, false)
+  if state.jobs.carves ~= nil or state.jobs.carves_index ~= nil then
+    assert_queue_index(state, "carves", cell_job_key, false)
+    for i, task in ipairs(state.jobs.carves or {}) do
+      assert(task.run_id == state.run_id and type(task.surface_name) == "string"
+        and type(task.x) == "number" and type(task.y) == "number",
+        "Diggy 开凿任务字段错误：" .. i)
+      assert(task.phase == "serpent" or task.phase == "room" or task.phase == "finish",
+        "Diggy 开凿任务阶段错误：" .. tostring(task.phase))
+      assert(type(task.coords) == "table" and type(task.index) == "number"
+        and type(task.carved_total) == "number", "Diggy 开凿任务进度错误：" .. i)
+    end
+  end
   assert_queue_index(state, "stress_cells", cell_job_key, false)
   assert_queue_index(state, "collapses", cell_job_key, true)
   assert_queue_index(state, "rumbles", cell_job_key, true)

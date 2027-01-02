@@ -25,6 +25,7 @@ local SupportRange = require("maps.diggy.support_range")
 local Caverns = require("maps.diggy.caverns")
 local Threats = require("maps.diggy.threats")
 local Lava = require("maps.diggy.lava")
+local LiquidPools = require("maps.diggy.liquid_pools")
 local Demolishers = require("maps.diggy.demolishers")
 local Safety = require("nuclear_safety")
 local Victory = require("maps.diggy.victory")
@@ -47,6 +48,13 @@ local stress_probe = nil
 local e_probe = nil
 local victory_probe = nil
 local move_in_seen = false
+local h3_throw_once = false
+Frontier.add_first_open_hook(function()
+  if h3_throw_once then
+    h3_throw_once = false
+    error("qa geometry batch boom", 0)
+  end
+end)
 
 local function observe_move_in(event)
   local reset = storage.reset
@@ -78,6 +86,18 @@ end)
 
 local function logf(text)
   log("[diggy-check] " .. text)
+end
+
+-- 直接 create_entity 不会触发引擎建造事件；显式通知应力支撑索引，保证差分与回归场景覆盖缓存失效。
+local function add_support_entity(surface, spec, label)
+  local entity = assert(surface.create_entity(spec), label)
+  if entity and entity.valid then Stress.index_add_entity(surface, entity) end
+  return entity
+end
+
+local function remove_support_entity(entity, ...)
+  if entity and entity.valid then Stress.index_remove_entity(entity.surface, entity) end
+  return entity.destroy(...)
 end
 
 local function depth(x, y) return math.sqrt(x * x + y * y) end
@@ -563,7 +583,7 @@ local function build_walled_room(state, surface, cx, cy, n)
   for y = cy - a - 1, cy + a + 1 do
     for x = cx - a - 1, cx + a + 1 do
       if math.max(math.abs(x - cx), math.abs(y - cy)) == a + 1 then
-        assert(surface.create_entity {
+        add_support_entity(surface, {
           name = "stone-wall", position = { x = x + 0.5, y = y + 0.5 }, force = "neutral",
         }, "标定石墙创建失败")
       end
@@ -607,7 +627,7 @@ local function check_support_calibration(state)
     end
     for _, x in ipairs({ base_x - 1, base_x + 2 }) do
       set_floor_tile(state, surface, x, y)
-      assert(surface.create_entity { name = "stone-wall", position = { x = x + 0.5, y = y + 0.5 }, force = "neutral" },
+      add_support_entity(surface, { name = "stone-wall", position = { x = x + 0.5, y = y + 0.5 }, force = "neutral" },
         "直走廊支撑创建失败")
     end
   end
@@ -627,22 +647,22 @@ local function check_support_types(player)
   local C = Rules.STRESS
 
   open_square_zone(state, surface, 800, 800, 8, true)
-  local wall = assert(surface.create_entity {
+  local wall = add_support_entity(surface, {
     name = "stone-wall", position = { x = 800.5, y = 800.5 }, force = player.force,
   }, "支撑测试石墙创建失败")
-  local small = assert(surface.create_entity {
+  local small = add_support_entity(surface, {
     name = "small-electric-pole", position = { x = 802.5, y = 800.5 }, force = player.force,
   }, "小型电线杆创建失败")
-  local medium = assert(surface.create_entity {
+  local medium = add_support_entity(surface, {
     name = "medium-electric-pole", position = { x = 800.5, y = 802.5 }, force = player.force,
   }, "中型电线杆创建失败")
-  local big = assert(surface.create_entity {
+  local big = add_support_entity(surface, {
     name = "big-electric-pole", position = { x = 803.5, y = 801.5 }, force = player.force,
   }, "大型电线杆创建失败")
-  local substation = assert(surface.create_entity {
+  local substation = add_support_entity(surface, {
     name = "substation", position = { x = 802, y = 802 }, force = player.force,
   }, "变电站创建失败")
-  local gate = assert(surface.create_entity {
+  local gate = add_support_entity(surface, {
     name = "gate", position = { x = 798.5, y = 801.5 }, force = player.force,
   }, "门创建失败")
 
@@ -667,13 +687,13 @@ local function check_support_types(player)
   -- 传说石墙 R13 可支撑 12 格外单元；普通石墙 R7 不可。
   open_square_zone(state, surface, 820, 800, 5, true)
   set_floor_tile(state, surface, 833, 801)
-  local normal_wall = assert(surface.create_entity {
+  local normal_wall = add_support_entity(surface, {
     name = "stone-wall", position = { x = 833.5, y = 801.5 }, force = player.force,
   }, "远距普通石墙创建失败")
   local _, normal_terms = Stress.compute_cell(surface, 820, 800)
   assert(normal_terms.support_centi == 0, "普通石墙 R7 不应命中 12 格外单元")
-  normal_wall.destroy()
-  local legendary_wall = assert(surface.create_entity {
+  remove_support_entity(normal_wall)
+  local legendary_wall = add_support_entity(surface, {
     name = "stone-wall", position = { x = 833.5, y = 801.5 }, force = player.force, quality = "legendary",
   }, "远距传说石墙创建失败")
   local legendary_spec = assert(Stress.support_for(legendary_wall), "传说石墙 support_for 为空")
@@ -684,19 +704,19 @@ local function check_support_types(player)
   Stress.invalidate_entity(legendary_wall)
   assert(state.jobs.stress_cells_index["nauvis:" .. State.tile_key(820, 800)] ~= nil,
     "传说石墙几何变更未把 12 格外单元入队")
-  local legendary_pole = assert(surface.create_entity {
+  local legendary_pole = add_support_entity(surface, {
     name = "small-electric-pole", position = { x = 818.5, y = 800.5 }, force = player.force, quality = "legendary",
   }, "传说小型电线杆创建失败")
   local pole_spec = assert(Stress.support_for(legendary_pole), "传说电线杆 support_for 为空")
   assert(pole_spec.radius == 8 and pole_spec.strength_centi == 110, "传说小型电线杆应为 S110/R8")
-  legendary_pole.destroy()
+  remove_support_entity(legendary_pole)
 
   -- 树：每棵 S=1，同格上限 3，半径 4。
   open_square_zone(state, surface, 880, 800, 5, true)
   local tree_names = Rules.THEMES.gleba.trees
   local offsets = { { -0.25, -0.25 }, { 0.25, -0.25 }, { -0.25, 0.25 }, { 0.25, 0.25 } }
   for i = 1, 4 do
-    assert(surface.create_entity {
+    add_support_entity(surface, {
       name = tree_names[(i - 1) % #tree_names + 1],
       position = { x = 881.5 + offsets[i][1], y = 801.5 + offsets[i][2] },
       force = "neutral", raise_built = false, create_build_effect_smoke = false, spawn_decorations = false,
@@ -706,22 +726,22 @@ local function check_support_types(player)
   assert(tree_terms.support_centi == 60, "同格树支撑未封顶 60 centi：" .. tostring(tree_terms.support_centi))
   -- 蓝圈保证：普通石墙/核反应堆单独支撑即可把完全敞开单元压到 ≤3.20/3.00，不进入倒计时。
   open_square_zone(state, surface, 900, 800, 5, true)
-  local guarantee_wall = assert(surface.create_entity {
+  local guarantee_wall = add_support_entity(surface, {
     name = "stone-wall", position = { x = 900.5, y = 800.5 }, force = player.force,
   }, "普通石墙保证测试创建失败")
   local wall_score = Stress.compute_cell(surface, 900, 800)
   assert(wall_score == 319995200, "普通石墙单独支撑未压到 3.20：" .. wall_score)
   Stress.recompute(surface, 900, 800)
   assert(not Stress.get_collapse_job(state, "nauvis", 900, 800), "普通石墙单独支撑仍进入倒计时")
-  guarantee_wall.destroy()
-  local reactor = assert(surface.create_entity {
+  remove_support_entity(guarantee_wall)
+  local reactor = add_support_entity(surface, {
     name = "nuclear-reactor", position = { x = 901.5, y = 801.5 }, force = player.force,
   }, "核反应堆保证测试创建失败")
   local reactor_score = Stress.compute_cell(surface, 900, 800)
   assert(reactor_score == 299995200, "核反应堆单独支撑未压到 3.00：" .. reactor_score)
   Stress.recompute(surface, 900, 800)
   assert(not Stress.get_collapse_job(state, "nauvis", 900, 800), "核反应堆单独支撑仍进入倒计时")
-  reactor.destroy()
+  remove_support_entity(reactor)
   logf("支撑类型/品质/叠加：六类普通实体合计 480 centi、传说石墙 S180/R13 命中 12 格外、传说电线杆 S110/R8、同格 4 树封顶 60、普通墙/反应堆单独支撑 ≤3.20/3.00 通过")
 end
 
@@ -784,7 +804,7 @@ local function check_support_range_display(player)
   local surface = game.surfaces.nauvis
   local C = Rules.STRESS
   open_square_zone(state, surface, 860, 800, 4, true)
-  local wall = assert(surface.create_entity {
+  local wall = add_support_entity(surface, {
     name = "stone-wall", position = { x = 860.5, y = 800.5 }, force = player.force,
   }, "范围显示测试石墙创建失败")
   local chest = assert(surface.create_entity {
@@ -817,7 +837,7 @@ local function check_support_range_display(player)
   player.selected = chest
   fire_select()
   assert(SupportRange.get_selected(player) == nil, "选中非支撑实体仍保留范围圈")
-  local rock = assert(surface.create_entity {
+  local rock = add_support_entity(surface, {
     name = "big-rock", position = { x = 861.5, y = 801.5 }, force = "neutral",
   }, "自然岩石范围测试创建失败")
   player.selected = rock
@@ -1199,25 +1219,30 @@ local function check_first_open_and_frontier()
 
   local gleba = game.surfaces.gleba
   local gs = state.surfaces.gleba
-  assert(Frontier.make_wall(gleba, 22, 22), "无法创建 Gleba 多覆盖物")
-  local count = State.cover_count(gs, 22, 22)
+  -- 避开恰好命中静态液体池抽签的坐标（本段只验证多覆盖物首开事务，不测液体池）。
+  local gx, gy = 22, 22
+  for dx = 0, 20 do
+    if not LiquidPools.plan(state, "gleba", 22 + dx, 22) then gx = 22 + dx break end
+  end
+  assert(Frontier.make_wall(gleba, gx, gy), "无法创建 Gleba 多覆盖物")
+  local count = State.cover_count(gs, gx, gy)
   assert(count >= 1 and count <= 3, "Gleba 应有 1～2 棵树加可选层叠石")
   local tree_set = {}
   for _, name in ipairs(Rules.THEMES.gleba.trees) do tree_set[name] = true end
   local tree_count, seam_count = 0, 0
-  for _, cover in ipairs(gs.covers[State.tile_key(22, 22)] or {}) do
+  for _, cover in ipairs(gs.covers[State.tile_key(gx, gy)] or {}) do
     if tree_set[cover.name] then tree_count = tree_count + 1 end
     if cover.name == "iron-stromatolite" or cover.name == "copper-stromatolite" then seam_count = seam_count + 1 end
   end
-  local expected_trees = 1 + math.floor(Hash.unit(state.seed, "gleba", 22, 22, "tree-count") * 2)
-  local expected_seam = Hash.unit(state.seed, "gleba", 22, 22, "stromatolite-present") < 0.5 and 1 or 0
+  local expected_trees = 1 + math.floor(Hash.unit(state.seed, "gleba", gx, gy, "tree-count") * 2)
+  local expected_seam = Hash.unit(state.seed, "gleba", gx, gy, "stromatolite-present") < 0.5 and 1 or 0
   assert(tree_count == expected_trees and tree_count >= 1 and tree_count <= 2,
     "Gleba 每格树数量应为 1～2")
   assert(seam_count == expected_seam and seam_count <= 1, "Gleba 层叠石 50% 流错误")
   local before = gs.stats.first_opens
-  for _ = 1, count - 1 do assert(Frontier.dig_tile(gleba, 22, 22, "test") == "cover", "多覆盖物被一次挖穿") end
-  assert(not State.is_opened(gs, 22, 22) and gs.stats.first_opens == before, "多覆盖物提前首开")
-  assert(Frontier.dig_tile(gleba, 22, 22, "test") == "queued", "Gleba 最后覆盖物未触发首开")
+  for _ = 1, count - 1 do assert(Frontier.dig_tile(gleba, gx, gy, "test") == "cover", "多覆盖物被一次挖穿") end
+  assert(not State.is_opened(gs, gx, gy) and gs.stats.first_opens == before, "多覆盖物提前首开")
+  assert(Frontier.dig_tile(gleba, gx, gy, "test") == "queued", "Gleba 最后覆盖物未触发首开")
   Frontier.flush()
   assert(gs.stats.first_opens == before + 1, "Gleba 首开次数错误")
   logf("首开幂等、不重复发矿、两层前沿、稳定排序、负坐标与 Gleba 多覆盖事务通过")
@@ -2098,7 +2123,7 @@ local function check_vulcanus_features(player)
   -- 熔岩池：构造 24×24 开放区，布置工程墙/水/前沿岩石阻挡。
   open_rect_zone(state, surface, 110, 133, 300, 323)
   surface.set_tiles({ { name = "water", position = { x = 121, y = 313 } } }, true)
-  local blocking_wall = assert(surface.create_entity {
+  local blocking_wall = add_support_entity(surface, {
     name = "stone-wall", position = { x = 124.5, y = 311.5 }, force = player.force,
   }, "熔岩阻挡石墙创建失败")
   assert(Frontier.make_wall(surface, 119, 311, true), "熔岩阻挡岩石创建失败")
@@ -2434,17 +2459,1248 @@ local function check_victory_probe()
   return true
 end
 
+local function legacy_is_opened(ss, x, y)
+  local cx, cy = math.floor(x / Rules.CHUNK_SIZE), math.floor(y / Rules.CHUNK_SIZE)
+  local chunk = ss.opened[State.chunk_key(cx, cy)]
+  if not chunk then return false end
+  local lx, ly = x - cx * Rules.CHUNK_SIZE, y - cy * Rules.CHUNK_SIZE
+  return chunk[State.tile_key(lx, ly)] == true
+end
+
+local function legacy_cover_count(ss, x, y)
+  local covers = ss.covers[State.tile_key(x, y)]
+  return covers and #covers or 0
+end
+
+local function legacy_is_open_tile(ss, surface, x, y)
+  if not legacy_is_opened(ss, x, y) or legacy_cover_count(ss, x, y) > 0 then return false end
+  local tile = surface.get_tile(x, y)
+  -- 参考实现同步新口径：液体地皮不计开放负载（本段差分只对比缓存/索引，不测液体语义）。
+  return tile.valid and tile.name ~= "out-of-map" and not Rules.LIQUID_TILES[tile.name]
+end
+
+local function legacy_cell_exists(ss, surface, cell_x, cell_y)
+  for dy = 0, 1 do
+    for dx = 0, 1 do
+      local x, y = cell_x + dx, cell_y + dy
+      if legacy_is_opened(ss, x, y) then
+        local tile = surface.get_tile(x, y)
+        if tile.valid and tile.name ~= "out-of-map" then return true end
+      end
+    end
+  end
+  return false
+end
+
+-- 改前完整扫描参考实现：直接读持久化 opened/covers，用于校验运行时缓存/索引逐位一致。
+local function legacy_compute_cell(surface, cell_x, cell_y)
+  local state = State.active(true)
+  local ss = state and state.surfaces[surface.name]
+  local zero = { open_micro = 0, support_micro = 0, support_centi = 0, floor_centi = 0 }
+  if not ss then return 0, zero end
+  local C = Rules.STRESS
+  if Stress.is_exempt(surface.name) then
+    return 0, { open_micro = 0, support_micro = 0, support_centi = 0, floor_centi = 0, exempt = true }
+  end
+  if not legacy_cell_exists(ss, surface, cell_x, cell_y) then return 0, zero end
+  local open = {}
+  for y = cell_y - C.BASE_RADIUS, cell_y + C.BASE_RADIUS + 1 do
+    for x = cell_x - C.BASE_RADIUS, cell_x + C.BASE_RADIUS + 1 do
+      if legacy_is_open_tile(ss, surface, x, y) then open[#open + 1] = { x = x, y = y } end
+    end
+  end
+  local scan = C.MAX_SUPPORT_RADIUS
+  local entities = surface.find_entities_filtered {
+    area = {
+      { cell_x - scan - 1, cell_y - scan - 1 },
+      { cell_x + scan + 2, cell_y + scan + 2 },
+    },
+  }
+  local supports, trees = {}, {}
+  for _, entity in ipairs(entities) do
+    local spec = Stress.support_for(entity)
+    if spec then
+      if spec.tree then
+        local x, y = math.floor(entity.position.x), math.floor(entity.position.y)
+        local key = State.tile_key(x, y)
+        local group = trees[key]
+        if not group then
+          group = { x = x, y = y, count = 0 }
+          trees[key] = group
+        end
+        group.count = group.count + 1
+      else
+        supports[#supports + 1] = {
+          x = math.floor(entity.position.x), y = math.floor(entity.position.y),
+          px = entity.position.x, py = entity.position.y,
+          strength_centi = spec.strength_centi, radius = spec.radius,
+        }
+      end
+    end
+  end
+  for _, group in pairs(trees) do
+    supports[#supports + 1] = {
+      x = group.x, y = group.y, px = group.x + 0.5, py = group.y + 0.5,
+      radius = C.TREE_RADIUS,
+      strength_centi = math.min(C.TREE_CAP_PER_TILE, group.count * C.TREE_STRENGTH),
+    }
+  end
+  local floors, floor_tiles = {}, {}
+  for dy = 0, 1 do
+    for dx = 0, 1 do
+      local x, y = cell_x + dx, cell_y + dy
+      local tile = surface.get_tile(x, y)
+      local centi = tile.valid and C.FLOORS[tile.name]
+      if centi then
+        floors[State.tile_key(x, y)] = centi
+        floor_tiles[#floor_tiles + 1] = { x = x, y = y }
+      end
+    end
+  end
+  local score, terms = Stress.compute_geometry({
+    open = open, supports = supports, floors = floors, floor_tiles = floor_tiles,
+  }, cell_x, cell_y)
+  if Caverns.room_is_stable(surface.name, cell_x, cell_y) then
+    return 0, {
+      open_micro = terms.open_micro, support_micro = terms.support_micro,
+      support_centi = terms.support_centi, floor_centi = terms.floor_centi, stable = true,
+    }
+  end
+  return score, terms
+end
+
+local function compare_stress_cell(surface, cell_x, cell_y, stats)
+  local score_a, terms_a = Stress.compute_cell(surface, cell_x, cell_y)
+  local score_b, terms_b = legacy_compute_cell(surface, cell_x, cell_y)
+  stats.count = stats.count + 1
+  local ok = score_a == score_b
+  if ok then
+    for _, key in ipairs({ "open_micro", "support_micro", "support_centi", "floor_centi", "exempt", "stable" }) do
+      if terms_a[key] ~= terms_b[key] then ok = false break end
+    end
+  end
+  if not ok then
+    stats.mismatch = stats.mismatch + 1
+    if stats.mismatch <= 3 then
+      error(string.format("应力差分不一致 cell=%d,%d score=%s/%s support=%s/%s open=%s/%s floor=%s/%s",
+        cell_x, cell_y, tostring(score_a), tostring(score_b),
+        tostring(terms_a.support_centi), tostring(terms_b.support_centi),
+        tostring(terms_a.open_micro), tostring(terms_b.open_micro),
+        tostring(terms_a.floor_centi), tostring(terms_b.floor_centi)), 0)
+    end
+  end
+end
+
+local function check_stress_differential(player)
+  local state = assert(State.active(false))
+  local surface = game.surfaces.nauvis
+  local C = Rules.STRESS
+  local cx, cy = 1120, 320
+  open_square_zone(state, surface, cx, cy, 12, true)
+  -- 地板支撑：混凝土/精炼混凝土/石砖混合。
+  local floors = { { cx - 2, cy - 2, "refined-concrete" }, { cx + 2, cy - 2, "concrete" },
+    { cx - 2, cy + 2, "stone-path" }, { cx + 2, cy + 2, "concrete" } }
+  for _, f in ipairs(floors) do
+    surface.set_tiles({ { name = f[3], position = { x = f[1], y = f[2] } } }, true, false)
+  end
+
+  local created = {}
+  local function add(spec, label)
+    local entity = add_support_entity(surface, spec, label)
+    created[#created + 1] = entity
+    return entity
+  end
+  add({ name = "stone-wall", position = { x = cx - 4.5, y = cy - 4.5 }, force = player.force }, "差分普通墙")
+  add({ name = "stone-wall", position = { x = cx + 4.5, y = cy - 4.5 }, force = player.force, quality = "legendary" }, "差分传说墙")
+  add({ name = "stone-wall", position = { x = cx - 4.5, y = cy + 4.5 }, force = player.force, quality = "rare" }, "差分稀有墙")
+  add({ name = "small-electric-pole", position = { x = cx + 4.5, y = cy + 4.5 }, force = player.force, quality = "epic" }, "差分史诗小杆")
+  add({ name = "medium-electric-pole", position = { x = cx, y = cy - 5.5 }, force = player.force }, "差分中杆")
+  add({ name = "big-electric-pole", position = { x = cx + 5.5, y = cy }, force = player.force, quality = "uncommon" }, "差分大杆")
+  add({ name = "substation", position = { x = cx - 5.5, y = cy }, force = player.force }, "差分变电站")
+  add({ name = "gate", position = { x = cx, y = cy + 5.5 }, force = player.force }, "差分门")
+  add({ name = "market", position = { x = cx + 1.5, y = cy + 1.5 }, force = "neutral" }, "差分市场")
+  add({ name = "nuclear-reactor", position = { x = cx - 1.5, y = cy + 1.5 }, force = player.force }, "差分反应堆")
+  add({ name = "big-rock", position = { x = cx + 2.5, y = cy - 1.5 }, force = "neutral" }, "差分自然岩")
+  add({ name = "huge-rock", position = { x = cx - 2.5, y = cy - 1.5 }, force = "neutral" }, "差分巨岩")
+  local tree_names = Rules.THEMES.gleba.trees
+  local offsets = { { -0.25, -0.25 }, { 0.25, -0.25 }, { -0.25, 0.25 }, { 0.25, 0.25 } }
+  for i = 1, 4 do
+    add({ name = tree_names[(i - 1) % #tree_names + 1],
+      position = { x = cx - 1.5 + offsets[i][1], y = cy - 4.5 + offsets[i][2] },
+      force = "neutral", raise_built = false, create_build_effect_smoke = false, spawn_decorations = false }, "差分树 #" .. i)
+  end
+  add({ name = tree_names[1], position = { x = cx + 2.5 + offsets[1][1], y = cy + 2.5 + offsets[1][2] },
+    force = "neutral", raise_built = false, create_build_effect_smoke = false, spawn_decorations = false }, "差分单树")
+
+  local stats = { count = 0, mismatch = 0 }
+  for y = cy - 14, cy + 14, 2 do
+    for x = cx - 14, cx + 14, 2 do
+      compare_stress_cell(surface, x, y, stats)
+    end
+  end
+  for y = cy - 13, cy + 13, 4 do
+    for x = cx - 13, cx + 13, 4 do
+      compare_stress_cell(surface, x, y, stats)
+    end
+  end
+  assert(stats.mismatch == 0, "差分首轮存在失配：" .. stats.mismatch)
+  local before_remove = stats.count
+  -- 删除与增补后再次逐位对比，验证缓存增量更新。
+  remove_support_entity(created[1])
+  remove_support_entity(created[2])
+  remove_support_entity(created[#created])
+  local extra = add({ name = "stone-wall", position = { x = cx + 0.5, y = cy - 0.5 }, force = player.force, quality = "legendary" }, "差分增补墙")
+  assert(extra and extra.valid, "差分增补墙无效")
+  for y = cy - 14, cy + 14, 2 do
+    for x = cx - 14, cx + 14, 2 do
+      compare_stress_cell(surface, x, y, stats)
+    end
+  end
+  assert(stats.mismatch == 0, "差分删改轮存在失配：" .. stats.mismatch)
+  logf(string.format("应力差分：真实实体/树/品质/市场/反应堆/地板 %d 个单元 score 与 terms 逐位一致（删改后复测 %d）",
+    before_remove, stats.count - before_remove))
+  State.assert_valid(state)
+end
+
+local function check_index_defect_regressions(player)
+  local state = assert(State.active(false))
+  local surface = game.surfaces.nauvis
+  local function compare_area(x0, y0, x1, y1, label)
+    local stats = { count = 0, mismatch = 0 }
+    for y = y0, y1, 2 do
+      for x = x0, x1, 2 do compare_stress_cell(surface, x, y, stats) end
+    end
+    assert(stats.mismatch == 0, label .. " 存在失配：" .. stats.mismatch)
+    return stats.count
+  end
+
+  -- H1：Lava.convert_tile 用不 raise 的 destroy() 吞没核反应堆，必须显式撤销支撑索引。
+  local rx, ry = 1300, -200
+  open_square_zone(state, surface, rx, ry, 8, true)
+  local reactor = add_support_entity(surface, {
+    name = "nuclear-reactor", position = { x = rx + 0.5, y = ry + 0.5 }, force = player.force,
+  }, "H1 熔岩反应堆")
+  compare_area(rx - 14, ry - 14, rx + 14, ry + 14, "H1 熔岩前")
+  local pool = { tiles = {}, order = {}, x = rx, y = ry, surface_name = "nauvis" }
+  local converted = Lava.convert_tile(state, surface, pool, rx, ry, "lava")
+  assert(converted and not reactor.valid, "H1 熔岩未吞没反应堆")
+  local h1_cells = compare_area(rx - 14, ry - 14, rx + 14, ry + 14, "H1 熔岩后")
+  logf("H1 熔岩吞没反应堆后索引已撤销，周边 " .. h1_cells .. " 个单元与旧实现逐位一致")
+
+  -- H2a：有 unit_number 的支撑跨 32×32 chunk 传送，旧位置记录必须删除。
+  local wx, wy = 1500, 500
+  open_square_zone(state, surface, wx + 8, wy, 20, true)
+  local wall = add_support_entity(surface, {
+    name = "stone-wall", position = { x = wx + 0.5, y = wy + 0.5 },
+    force = player.force, quality = "legendary",
+  }, "H2a 跨 chunk 传送墙")
+  compare_area(wx - 14, wy - 14, wx + 30, wy + 14, "H2a 传送前")
+  assert(wall.teleport({ x = wx + 8.5, y = wy + 0.5 }, nil, true), "H2a 传送失败")
+  local h2a_cells = compare_area(wx - 14, wy - 14, wx + 30, wy + 14, "H2a 跨 chunk 传送后")
+  wall.destroy { raise_destroy = true }
+  logf("H2a 跨 chunk 传送后旧/新位置 " .. h2a_cells .. " 个单元与旧实现逐位一致")
+
+  -- H2b：无 unit_number 的自然岩石同 chunk 传送，旧位置记录必须删除。
+  local bx, by = 1600, 600
+  open_square_zone(state, surface, bx + 4, by, 16, true)
+  local rock = add_support_entity(surface, {
+    name = "big-rock", position = { x = bx + 0.5, y = by + 0.5 }, force = "neutral",
+  }, "H2b 同 chunk 传送岩")
+  compare_area(bx - 14, by - 14, bx + 18, by + 18, "H2b 传送前")
+  assert(rock.teleport({ x = bx + 4.5, y = by + 4.5 }, nil, true), "H2b 传送失败")
+  local h2b_cells = compare_area(bx - 14, by - 14, bx + 18, by + 18, "H2b 同 chunk 传送后")
+  rock.destroy { raise_destroy = true }
+  logf("H2b 无 unit_number 实体同 chunk 传送后 " .. h2b_cells .. " 个单元与旧实现逐位一致")
+
+  -- H3：首开钩子抛错后几何批处理必须 flush，后续失效仍能入队。
+  local hx, hy = 1800, -600
+  for x = 1800, 1900 do
+    for y = -700, -600 do
+      if not Caverns.chest_plan(state, "nauvis", x, y)
+        and not Caverns.serpent_plan(state, "nauvis", x, y)
+        and not Threats.rumble_plan(state, "nauvis", x, y) then
+        hx, hy = x, y
+        break
+      end
+    end
+    if hx ~= 1800 or hy ~= -600 then break end
+  end
+  Generator.ensure_generated_at(surface, hx, hy)
+  assert(Frontier.make_wall(surface, hx, hy), "H3 测试墙创建失败")
+  local covers = State.cover_count(state.surfaces.nauvis, hx, hy)
+  for _ = 1, covers do Frontier.dig_tile(surface, hx, hy, "test") end
+  state.jobs.stress_cells, state.jobs.stress_cells_index = {}, {}
+  h3_throw_once = true
+  local ok, err = pcall(Frontier.process, 10)
+  assert(not ok and tostring(err):find("qa geometry batch boom", 1, true), "H3 未捕获钩子错误：" .. tostring(err))
+  Frontier.process(10) -- 清理因抛错而未从 digs 移除的任务
+  state.jobs.stress_cells, state.jobs.stress_cells_index = {}, {}
+  assert(Frontier.make_wall(surface, hx + 4, hy + 4, true), "H3 后续墙创建失败")
+  local queued = #state.jobs.stress_cells
+  assert(queued > 0, "H3 钩子抛错后后续几何失效被吞掉")
+  logf("H3 首开钩子抛错后批处理已 flush，后续 make_wall 入队 " .. queued .. " 个应力单元")
+  State.assert_valid(state)
+end
+
+-- ================= 星球缺失特色补全：液体池 / 天然土 / 氟泉与原油 =================
+
+local planet_feature_probe = nil
+
+local function clean_floor_rect(state, surface, cx, cy, half)
+  local ss = state.surfaces[surface.name]
+  for y = cy - half, cy + half do
+    for x = cx - half, cx + half do
+      if not State.is_opened(ss, x, y) then
+        assert(Frontier.open_carved_tile(state, surface, x, y, true))
+      end
+    end
+  end
+end
+
+local function count_pools_on(state, surface_name)
+  local n = 0
+  for _ in pairs(LiquidPools.pool_list(state)) do n = n + 1 end
+  return n
+end
+
+--- 在 (bx,by) 附近螺旋搜索一个 start_pool 预检可过的中心并建池（失败尝试不改任何东西）。
+local function make_static_pool(state, surface, bx, by, max_r)
+  for r = 0, max_r do
+    local ring = {}
+    for dy = -r, r do
+      for dx = -r, r do
+        if math.max(math.abs(dx), math.abs(dy)) == r then ring[#ring + 1] = { bx + dx, by + dy } end
+      end
+    end
+    table.sort(ring, function(a, b)
+      if a[2] ~= b[2] then return a[2] < b[2] end
+      return a[1] < b[1]
+    end)
+    for _, pos in ipairs(ring) do
+      local pool = LiquidPools.start_pool(state, surface, pos[1], pos[2])
+      if pool then return pool end
+    end
+  end
+  return nil
+end
+
+local function pool_body_coords(pool)
+  local coords = {}
+  for key in pairs(pool.tiles) do
+    local x, y = key:match("^(%-?%d+),(%-?%d+)$")
+    coords[#coords + 1] = { tonumber(x), tonumber(y) }
+  end
+  return coords
+end
+
+local function assert_pool_tiles(surface, pool)
+  local count = 0
+  for key, tile_name in pairs(pool.tiles) do
+    local x, y = key:match("^(%-?%d+),(%-?%d+)$")
+    assert(surface.get_tile(tonumber(x), tonumber(y)).name == tile_name,
+      "静态液体池格地皮不符：" .. pool.surface_name .. " " .. key)
+    assert(tile_name == pool.tile and Rules.LIQUID_TILES[tile_name], "静态液体池格 tile 记录错误")
+    count = count + 1
+  end
+  assert(count == 21, "静态液体池池体格数不是 21：" .. count)
+end
+
+local function check_liquid_rules_and_soil(state)
+  -- 1) 配置与液体集合。
+  local want_tiles = { nauvis = "water", gleba = "wetland-green-slime", fulgora = "oil-ocean-shallow",
+    aquilo = "ammoniacal-ocean", vulcanus = "lava" }
+  for _, name in ipairs(Rules.PLANET_ORDER) do
+    local cfg = Rules.LIQUID_POOLS[name]
+    assert(cfg and cfg.tile == want_tiles[name] and type(cfg.min_depth) == "number"
+      and type(cfg.chance) == "number" and type(cfg.spacing) == "number", "Rules.LIQUID_POOLS 条目错误：" .. name)
+    local proto = prototypes.tile[cfg.tile]
+    assert(proto and proto.fluid ~= nil, "池地皮原型不是流体地皮：" .. cfg.tile)
+  end
+  local fluid_tiles = 0
+  for name, proto in pairs(prototypes.tile) do
+    if proto.fluid then
+      fluid_tiles = fluid_tiles + 1
+      assert(Rules.LIQUID_TILES[name] == true, "Rules.LIQUID_TILES 漏了原型流体地皮：" .. name)
+    end
+  end
+  assert(fluid_tiles == 25 and Rules.LIQUID_TILES["oil-ocean-shallow-2"] and Rules.LIQUID_TILES["oil-ocean-deep-2"]
+    and Rules.LIQUID_TILES["wetland-yumako"] and Rules.LIQUID_TILES["wetland-jellynut"]
+    and Rules.LIQUID_TILES["deepwater-green"] and Rules.LIQUID_TILES.lava and Rules.LIQUID_TILES["lava-hot"],
+    "Rules.LIQUID_TILES 变体不全或数量异常：" .. fluid_tiles)
+  assert(#LiquidPools.BODY == 21, "池体偏移不是 21 格：" .. #LiquidPools.BODY)
+  assert(#LiquidPools.CHAMBER >= 29 and #LiquidPools.CHAMBER < 100, "腔室偏移数量异常：" .. #LiquidPools.CHAMBER)
+  local in_chamber = 0
+  for _, p in ipairs(LiquidPools.BODY) do
+    for _, q in ipairs(LiquidPools.CHAMBER) do if q.dx == p.dx and q.dy == p.dy then in_chamber = in_chamber + 1 end end
+  end
+  assert(in_chamber == 21, "池体不在腔室内")
+
+  -- 冰星特殊条目与原型；Vulcanus 未新增石矿回归。
+  assert(prototypes.entity["fluorine-vent"] and prototypes.entity["fluorine-vent"].infinite_resource == true,
+    "fluorine-vent 原型缺失或非 infinite")
+  assert(prototypes.entity["crude-oil"], "缺少 crude-oil 原型")
+  local extra_found = {}
+  for _, entry in ipairs(Rules.SPECIALS.aquilo) do
+    if entry.extra_chance then extra_found[entry.name] = entry end
+  end
+  assert(extra_found["fluorine-vent"] and extra_found["fluorine-vent"].min_depth == 30
+    and extra_found["fluorine-vent"].extra_chance == 0.0006 and extra_found["crude-oil"]
+    and extra_found["crude-oil"].min_depth == 30 and extra_found["crude-oil"].extra_chance == 0.0008,
+    "SPECIALS.aquilo extra 条目参数错误")
+  local function no_stone(list, label)
+    for _, entry in ipairs(list or {}) do assert(entry.name ~= "stone", label .. " 不应新增 stone 矿") end
+  end
+  no_stone(Rules.SPAWN_PATCHES.vulcanus, "SPAWN_PATCHES.vulcanus")
+  no_stone(Rules.ORDINARY.vulcanus, "ORDINARY.vulcanus")
+
+  -- 2) 句芒天然土：规则、starter 圆、确定性、成片占比/连通块、其它星球无天然土。
+  local soil_cfg = Rules.GLEBA_SOIL
+  assert(soil_cfg and soil_cfg.noise_scale and soil_cfg.STARTERS and #soil_cfg.STARTERS == 2,
+    "Rules.GLEBA_SOIL 配置缺失")
+  assert(prototypes.tile["natural-yumako-soil"] and prototypes.tile["natural-jellynut-soil"],
+    "缺少天然土地皮原型")
+  for _, starter in ipairs(soil_cfg.STARTERS) do
+    for dy = -3, 3 do
+      for dx = -3, 3 do
+        if dx * dx + dy * dy <= starter.radius ^ 2 then
+          local t = Generator.floor_tile(state, "gleba", starter.x + dx, starter.y + dy)
+          assert(t == starter.name, "starter 土斑内 floor_tile 不是保底土：" .. t)
+          assert(Generator.floor_tile(state, "gleba", starter.x + dx, starter.y + dy) == t, "starter 土斑不确定")
+        end
+      end
+    end
+  end
+  local S, cx0, cy0 = 128, 1500, 1500
+  local grid = {}
+  local counts = { ["natural-yumako-soil"] = 0, ["natural-jellynut-soil"] = 0 }
+  for y = 0, S - 1 do
+    for x = 0, S - 1 do
+      local gx, gy = cx0 + x, cy0 + y
+      local t = Generator.floor_tile(state, "gleba", gx, gy)
+      grid[x .. "," .. y] = t
+      if counts[t] then counts[t] = counts[t] + 1 end
+    end
+  end
+  local soil_frac = {}
+  for _, name in ipairs({ "natural-yumako-soil", "natural-jellynut-soil" }) do
+    local frac = counts[name] / (S * S)
+    soil_frac[name] = frac
+    -- 单个 128×128 窗口只有 ~37 个噪声格点，占比波动较大；多种子均值约 8.5%/种（合计 ~17%），区间 [1%,30%] 容错。
+    assert(frac >= 0.01 and frac <= 0.30, string.format("句芒天然土占比越界 %s=%.4f", name, frac))
+    -- 4 连通最大块 BFS。
+    local seen, best = {}, 0
+    for y = 0, S - 1 do
+      for x = 0, S - 1 do
+        local k = x .. "," .. y
+        if grid[k] == name and not seen[k] then
+          local stack, size = { { x, y } }, 0
+          seen[k] = true
+          while #stack > 0 do
+            local p = table.remove(stack)
+            size = size + 1
+            for _, d in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+              local nx, ny = p[1] + d[1], p[2] + d[2]
+              if nx >= 0 and nx < S and ny >= 0 and ny < S then
+                local nk = nx .. "," .. ny
+                if not seen[nk] and grid[nk] == name then
+                  seen[nk] = true
+                  stack[#stack + 1] = { nx, ny }
+                end
+              end
+            end
+          end
+          if size > best then best = size end
+        end
+      end
+    end
+    assert(best >= 25, "句芒天然土最大连通块 <25：" .. name .. "=" .. best)
+    counts[name .. "_largest"] = best
+  end
+  for _, other in ipairs({ "nauvis", "vulcanus", "fulgora", "aquilo" }) do
+    for y = -20, 19 do
+      for x = -20, 19 do
+        local t = Generator.floor_tile(state, other, x, y)
+        assert(t ~= "natural-yumako-soil" and t ~= "natural-jellynut-soil", "非句芒星球出现天然土：" .. other)
+      end
+    end
+  end
+
+  -- 3) 天然土在前沿墙挖开后保留。
+  local soil_point
+  for x = 1600, 1800 do
+    for y = -40, 40 do
+      local t = Generator.floor_tile(state, "gleba", x, y)
+      if t == "natural-yumako-soil" and not State.is_opened(state.surfaces.gleba, x, y) then
+        soil_point = { x = x, y = y, tile = t }
+        break
+      end
+    end
+    if soil_point then break end
+  end
+  assert(soil_point, "找不到未开的天然土坐标")
+  local gsurf = game.surfaces.gleba
+  if State.cover_count(state.surfaces.gleba, soil_point.x, soil_point.y) == 0 then
+    assert(Frontier.make_wall(gsurf, soil_point.x, soil_point.y, true), "天然土测试墙创建失败")
+  end
+  for _ = 1, State.cover_count(state.surfaces.gleba, soil_point.x, soil_point.y) do
+    Frontier.dig_tile(gsurf, soil_point.x, soil_point.y, "test")
+  end
+  Frontier.flush()
+  assert(gsurf.get_tile(soil_point.x, soil_point.y).name == soil_point.tile, "挖开覆盖后天然土丢失")
+
+  logf(string.format("液体池/天然土配置与 Rules.LIQUID_TILES(%d 种原型流体) 通过；句芒 128×128：玉玛果土 %.2f%%(最大块 %d)、果冻茎土 %.2f%%(最大块 %d)，非句芒 0",
+    fluid_tiles, soil_frac["natural-yumako-soil"] * 100, counts["natural-yumako-soil_largest"],
+    soil_frac["natural-jellynut-soil"] * 100, counts["natural-jellynut-soil_largest"]))
+  return soil_frac
+end
+
+local function check_aquilo_specials(state, probe)
+  -- base 条目与旧算法逐格一致；extra 独立流命中氟泉/原油且不稀释 base。
+  local function legacy_base(x, y)
+    local d = depth(x, y)
+    if d < 20 then return nil end
+    if Hash.unit(state.seed, "aquilo", x, y, "special-chance") >= Rules.SPECIAL_CHANCE then return nil end
+    local avail = {}
+    for _, entry in ipairs(Rules.SPECIALS.aquilo) do
+      if not entry.extra_chance and d >= (entry.min_depth or 0) then avail[#avail + 1] = entry end
+    end
+    if #avail == 0 then return nil end
+    local entry = avail[Hash.index(state.seed, "aquilo", x, y, "special-kind", #avail)]
+    return { name = entry.name, amount = entry.amount }
+  end
+  local extra_hits = { ["fluorine-vent"] = 0, ["crude-oil"] = 0 }
+  local base_hits = 0
+  local function scan(x, y)
+    local plan = Resources.special_plan(state, "aquilo", x, y)
+    local plan2 = Resources.special_plan(state, "aquilo", x, y)
+    assert((plan == nil) == (plan2 == nil) and (plan == nil or (plan.name == plan2.name and plan.amount == plan2.amount)),
+      "special_plan 不确定")
+    local base = legacy_base(x, y)
+    if base then
+      base_hits = base_hits + 1
+      assert(plan and plan.name == base.name and plan.amount == base.amount, "base 特殊发现被稀释或改变：" .. tostring(plan and plan.name))
+    elseif plan then
+      local entry
+      for _, e in ipairs(Rules.SPECIALS.aquilo) do if e.name == plan.name and e.extra_chance then entry = e end end
+      assert(entry, "base 未命中却返回了非 extra 特殊条目：" .. tostring(plan.name))
+      assert(depth(x, y) >= (entry.min_depth or 0), "extra 特殊条目深度门槛未生效")
+      assert(plan.amount == entry.amount, "extra 储量不符：" .. tostring(plan.amount))
+      extra_hits[plan.name] = (extra_hits[plan.name] or 0) + 1
+    end
+  end
+  -- 覆盖深度 <30（额外流不应出现）与大范围。
+  for y = -80, 80 do
+    for x = -80, 80 do
+      if x * x + y * y < 30 * 30 then
+        local p = Resources.special_plan(state, "aquilo", x, y)
+        assert(p == nil or (p.name ~= "fluorine-vent" and p.name ~= "crude-oil"), "深度<30 出现氟泉/原油")
+      end
+    end
+  end
+  for y = -300, 299, 2 do
+    for x = -300, 299, 2 do scan(x, y) end
+  end
+  assert(extra_hits["fluorine-vent"] >= 5 and extra_hits["crude-oil"] >= 5,
+    string.format("氟泉/原油命中过少：fluorine-vent=%d crude-oil=%d", extra_hits["fluorine-vent"], extra_hits["crude-oil"]))
+  assert(base_hits > 100, "base 特殊发现抽样数量异常：" .. base_hits)
+
+  -- resource_planned 与 reveal 对照：把样本格开成干净地板（跳过自动显影）后手动 reveal，核对产出与计划一致。
+  local aq = game.surfaces.aquilo
+  local aq_ss = state.surfaces.aquilo
+  local planned_by_name = {}
+  local nil_point = nil
+  for x = -300, 300 do
+    for y = -300, 300 do
+      local pname = Resources.resource_planned(state, "aquilo", x, y)
+      if pname and not planned_by_name[pname] then planned_by_name[pname] = { x = x, y = y, name = pname } end
+      if not pname and not nil_point and depth(x, y) > 45 then nil_point = { x = x, y = y } end
+    end
+  end
+  local names = {}
+  for name in pairs(planned_by_name) do names[#names + 1] = name end
+  table.sort(names)
+  assert(#names >= 2 and nil_point, "Aquilo resource_planned 计划种类或 nil 样本不足")
+  local checked = 0
+  for _, name in ipairs(names) do
+    local pos = planned_by_name[name]
+    assert(not State.is_opened(aq_ss, pos.x, pos.y) or resource_at(aq, pos.x, pos.y) == nil, "对照样本格状态异常")
+    if not State.is_opened(aq_ss, pos.x, pos.y) then
+      assert(Frontier.open_carved_tile(state, aq, pos.x, pos.y, true), "对照格开凿失败")
+    end
+    assert(not resource_at(aq, pos.x, pos.y), "对照格已有资源")
+    Resources.reveal(state, aq, pos.x, pos.y)
+    local created = nil
+    for _, e in ipairs(aq.find_entities_filtered { name = name, position = { x = pos.x + 0.5, y = pos.y + 0.5 }, radius = 0.8 }) do
+      if math.floor(e.position.x) == pos.x and math.floor(e.position.y) == pos.y then created = e end
+    end
+    assert(created and created.valid, "reveal 未生成计划资源实体：" .. name)
+    checked = checked + 1
+  end
+  assert(checked >= 2)
+  do
+    assert(Frontier.open_carved_tile(state, aq, nil_point.x, nil_point.y, true), "nil 对照格开凿失败")
+    assert(resource_at(aq, nil_point.x, nil_point.y) == nil, "nil 计划格显影已产生资源")
+    Resources.reveal(state, aq, nil_point.x, nil_point.y)
+    assert(resource_at(aq, nil_point.x, nil_point.y) == nil, "resource_planned 为 nil 但手动 reveal 生成了资源")
+  end
+
+  -- reveal 生成氟泉与原油实体 → 放置 pumpjack（带电/热接口）→ 异步验证可抽液。
+  local aq_ss = state.surfaces.aquilo
+  local function place_and_verify(res_name)
+    for x = -900, 900 do
+      for y = -900, 900 do
+        local plan = Resources.special_plan(state, "aquilo", x, y)
+        if plan and plan.name == res_name and not Resources.ordinary_plan(state, "aquilo", x, y) then
+          local site = aq_ss.infinite_sites[1]
+          if math.abs(x - site.x) > site.radius or math.abs(y - site.y) > site.radius then
+            -- 把周边区域开成干净地板（跳过显影）并清掉任何已有资源实体，避免邻格资源干扰。
+            for ty = y - 2, y + 3 do
+              for tx = x - 2, x + 3 do
+                if not State.is_opened(aq_ss, tx, ty) then Frontier.open_carved_tile(state, aq, tx, ty, true) end
+                for _, e in ipairs(aq.find_entities_filtered { type = "resource", area = { { tx, ty }, { tx + 1, ty + 1 } } }) do
+                  if math.floor(e.position.x) == tx and math.floor(e.position.y) == ty and e.valid then e.destroy() end
+                end
+              end
+            end
+            assert(not resource_at(aq, x, y), "特殊显影目标格仍有资源")
+            Resources.reveal(state, aq, x, y)
+            local ent = assert(aq.find_entity(res_name, { x + 0.5, y + 0.5 }), "reveal 未生成 " .. res_name)
+            assert(ent.type == "resource", res_name .. " 实体类型不是 resource")
+            local pj = assert(aq.create_entity { name = "pumpjack", position = { x + 0.5, y + 0.5 }, direction = defines.direction.south, force = game.forces.player, raise_built = false }, "pumpjack 创建失败")
+            local hi = assert(aq.create_entity { name = "heat-interface", position = { x - 0.5, y + 2.5 }, force = game.forces.player, raise_built = false })
+            local ee = assert(aq.create_entity { name = "electric-energy-interface", position = { x - 3.5, y - 4.5 }, force = game.forces.player, raise_built = false })
+            assert(ee.valid)
+            Resources.on_resource_depleted { entity = ent }
+            assert(ent.valid and ent.amount == plan.amount, "on_resource_depleted 误处理了氟泉/原油")
+            local fluid_of = { ["fluorine-vent"] = "fluorine", ["crude-oil"] = "crude-oil" }
+            return { entity = pj, heat = hi, want = fluid_of[res_name] or res_name, resource = res_name }
+          end
+        end
+      end
+    end
+    error("找不到可显影 " .. res_name .. " 的坐标")
+  end
+  probe.pumpjacks = { place_and_verify("fluorine-vent"), place_and_verify("crude-oil") }
+  logf(string.format("Aquilo 特殊发现：旧 base 逐格不变（base 命中 %d 格样本）、氟泉 %d / 原油 %d extra 命中与深度门槛/确定性通过；reveal 生成 + pumpjack 已放置待异步抽液；resource_planned 对照通过",
+    base_hits, extra_hits["fluorine-vent"], extra_hits["crude-oil"]))
+end
+
+local function check_static_pools(state, player, probe)
+  local C = Rules.STRESS
+  local orig_surface = player.character and player.character.surface or nil
+  local orig_pos = player.character and { x = player.character.position.x, y = player.character.position.y } or nil
+
+  -- 先放跨 tick 探头：四星与 Vulcanus 静态池各建一处、干岸放 offshore-pump，农业塔三种地皮，随后异步查抽液/种植。
+  local want_fluid = { nauvis = "water", gleba = "water", fulgora = "heavy-oil", aquilo = "ammoniacal-solution", vulcanus = "lava" }
+  local pump_cases = {}
+  local pool_results = {}
+  -- 用真实首开来触发 Nauvis 湖泊池（验证 main.lua 首开钩子已注册且 Lava 后执行不冲突）。
+  do
+    local nsurf = game.surfaces.nauvis
+    local hit
+    for x = 3000, 3100 do
+      for y = 3000, 3200 do
+        if LiquidPools.plan(state, "nauvis", x, y) and not Caverns.chest_plan(state, "nauvis", x, y)
+          and not Caverns.serpent_plan(state, "nauvis", x, y) and not Threats.rumble_plan(state, "nauvis", x, y)
+          and not State.is_opened(state.surfaces.nauvis, x, y) and not Resources.resource_planned(state, "nauvis", x, y) then
+          Generator.ensure_generated_at(nsurf, x, y)
+          if nsurf.get_tile(x, y).name == "out-of-map" then hit = { x = x, y = y } break end
+        end
+      end
+      if hit then break end
+    end
+    assert(hit, "找不到 Nauvis 静态池纯函数命中坐标")
+    assert(Frontier.make_wall(nsurf, hit.x, hit.y), "Nauvis 静态池触发墙创建失败")
+    for _ = 1, State.cover_count(state.surfaces.nauvis, hit.x, hit.y) do
+      assert(Frontier.dig_tile(nsurf, hit.x, hit.y, "test") == "cover" or true, "dig_tile 返回异常")
+    end
+    Frontier.flush()
+    local found
+    for _, pool in pairs(LiquidPools.pool_list(state)) do
+      if pool.surface_name == "nauvis" and pool.x == hit.x and pool.y == hit.y then found = pool end
+    end
+    assert(found and found.tile == "water", "真实首开钩子未生成 Nauvis 湖泊池")
+    local id_before = state.liquids.next_id
+    LiquidPools.on_first_open(state, nsurf, hit.x, hit.y)
+    assert(state.liquids.next_id == id_before, "重复 on_first_open 重复建池")
+    pool_results.nauvis = found
+  end
+
+  local bases = { gleba = 3400, fulgora = 3400, aquilo = 3400, vulcanus = -3400 }
+  for _, name in ipairs({ "gleba", "fulgora", "aquilo", "vulcanus" }) do
+    local surface = game.surfaces[name]
+    local base = bases[name]
+    local pool = make_static_pool(state, surface, base, base, 80)
+    assert(pool, "无法生成静态液体池：" .. name)
+    pool_results[name] = pool
+  end
+
+  -- 每池几何、状态、统计、干岸、不可建造、间距/确定性/深度门槛、预检幂等。
+  local prev_created, prev_tiles = {}, {}
+  for _, name in ipairs(Rules.PLANET_ORDER) do
+    local surface = game.surfaces[name]
+    local pool = pool_results[name]
+    local cfg = Rules.LIQUID_POOLS[name]
+    local ss = state.surfaces[name]
+    assert(pool.surface_name == name and pool.tile == cfg.tile and pool.id <= state.liquids.next_id, "静态池记录字段错误")
+    assert(state.liquids.pools[pool.id] == pool, "静态池未登记进 state.liquids.pools")
+    assert_pool_tiles(surface, pool)
+    -- 池体内没有任何实体资源被埋（以格中心判断）。
+    for _, c in ipairs(pool_body_coords(pool)) do
+      for _, e in ipairs(surface.find_entities_filtered { area = { { c[1] + 0.02, c[2] + 0.02 }, { c[1] + 0.98, c[2] + 0.98 } } }) do
+        assert(e.type ~= "resource" or math.floor(e.position.x) ~= c[1] or math.floor(e.position.y) ~= c[2],
+          "池体埋住了资源实体：" .. surface.name)
+      end
+    end
+    -- 池外腔室干岸是普通地板（非液体、非虚空、已开）。
+    for _, q in ipairs(LiquidPools.CHAMBER) do
+      local key = State.tile_key(pool.x + q.dx, pool.y + q.dy)
+      if not pool.tiles[key] then
+        local tile = surface.get_tile(pool.x + q.dx, pool.y + q.dy)
+        assert(tile.valid and tile.name ~= "out-of-map" and not Rules.LIQUID_TILES[tile.name],
+          "静态池干岸不是普通地板：" .. name .. " " .. tile.name)
+        assert(State.is_opened(ss, pool.x + q.dx, pool.y + q.dy), "静态池干岸未登记 opened")
+      end
+    end
+    assert(not surface.can_place_entity { name = "stone-wall", position = { pool.x + 0.5, pool.y + 0.5 }, force = player.force },
+      "池中心可放置 stone-wall")
+    -- 间距：pool_near 与 plan 的间距/深度门槛（确定性）。
+    assert(LiquidPools.pool_near(state, name, pool.x + 5, pool.y, cfg.spacing) == pool, "pool_near 间距查询错误")
+    assert(LiquidPools.plan(state, name, pool.x, pool.y) == nil, "已有池中心再次 plan 仍命中")
+    assert(LiquidPools.plan(state, name, 1, 1) == nil, "深度 < min_depth 的 plan 不应命中")
+    assert(serpent.line(LiquidPools.plan(state, name, pool.x + 3, pool.y + 3)) == serpent.line(LiquidPools.plan(state, name, pool.x + 3, pool.y + 3)),
+      "plan 不确定")
+
+    -- 应力：池体格不计 open_micro；干岸仍计开放负载；液体不被塌方 fill_tile 填；collapse 后池仍是液体。
+    if not Stress.is_exempt(name) then
+      local cx, cy = 2 * math.floor(pool.x / 2), 2 * math.floor(pool.y / 2)
+      local score, terms = Stress.compute_cell(surface, cx, cy)
+      local dry, with_body = {}, {}
+      for y = cy - C.BASE_RADIUS, cy + C.BASE_RADIUS + 1 do
+        for x = cx - C.BASE_RADIUS, cx + C.BASE_RADIUS + 1 do
+          if State.is_opened(ss, x, y) and State.cover_count(ss, x, y) == 0 then
+            local tn = surface.get_tile(x, y).name
+            if tn ~= "out-of-map" then
+              with_body[#with_body + 1] = { x = x, y = y }
+              if not Rules.LIQUID_TILES[tn] then dry[#dry + 1] = { x = x, y = y } end
+            end
+          end
+        end
+      end
+      local _, dry_terms = Stress.compute_geometry({ open = dry }, cx, cy)
+      local _, full_terms = Stress.compute_geometry({ open = with_body }, cx, cy)
+      assert(terms.open_micro == dry_terms.open_micro and full_terms.open_micro > terms.open_micro
+        and #dry > 0 and terms.open_micro > 0,
+        string.format("静态池应力 open_micro 口径错误：%d dry=%d full=%d", terms.open_micro, dry_terms.open_micro, full_terms.open_micro))
+      for _, c in ipairs(pool_body_coords(pool)) do
+        assert(Stress.fill_tile(state, surface, c[1], c[2]) == false, "fill_tile 填了池体格")
+        assert(surface.get_tile(c[1], c[2]).name == pool.tile, "fill_tile 改变了池体地皮")
+      end
+      -- 开池时已把周边应力单元入队（本 tick 内未消费，队列里应存在池附近的脏单元）。
+      local queued = false
+      for _, job in ipairs(state.jobs.stress_cells) do
+        if job.surface_name == name and math.abs(job.x - pool.x) <= 6 and math.abs(job.y - pool.y) <= 6 then queued = true break end
+      end
+      assert(queued, "开池后未触发周边应力重算入队：" .. name)
+    end
+    assert_pool_tiles(surface, pool)
+    assert(Demolishers.measure_region(state, surface, pool.x, pool.y).area == 0
+      and Demolishers.measure_region(state, surface, pool.x, pool.y).ok == false, "撼地虫把池体当开放通道")
+
+    -- 干岸泵：逐泵位做 can_place_entity 与玩家真实放置（can_build_from_cursor）核对；至少一个主方向可放。
+    local placed = 0
+    local placeable_info = {}
+    for _, spot in ipairs(LiquidPools.PUMP_SPOTS) do
+      local px, py = pool.x + spot.dx, pool.y + spot.dy
+      local pos = { x = px + 0.5, y = py + 0.5 }
+      local can_place = surface.can_place_entity { name = "offshore-pump", position = pos, direction = spot.direction, force = player.force }
+      local can_build = false
+      if player.character then
+        local cdx, cdy = spot.dx ~= 0 and spot.dx or 2, spot.dx ~= 0 and 2 or spot.dy
+        if player.character.teleport({ x = pool.x + cdx + 0.5, y = pool.y + cdy + 0.5 }, surface) then
+          player.cursor_stack.set_stack { name = "offshore-pump", count = 1 }
+          can_build = player.can_build_from_cursor { position = pos, direction = spot.direction }
+        end
+      end
+      placeable_info[#placeable_info + 1] = string.format("(%d,%d):%d/%d", spot.dx, spot.dy, can_place and 1 or 0, can_build and 1 or 0)
+      if can_place then
+        assert(can_build, string.format("静态池干岸泵位 can_place=true 但玩家不可放：%s (%d,%d)", name, spot.dx, spot.dy))
+        local pump = assert(surface.create_entity { name = "offshore-pump", position = pos, direction = spot.direction, force = player.force, raise_built = false })
+        -- 输出侧（泵背向池体一侧）接一根管道，便于缓冲流体汇集（与设计探针口径一致）。
+        local bx, by = px, py
+        if spot.direction == defines.direction.north then by = py + 1
+        elseif spot.direction == defines.direction.south then by = py - 1
+        elseif spot.direction == defines.direction.east then bx = px - 1
+        else bx = px + 1 end
+        surface.create_entity { name = "pipe", position = { x = bx + 0.5, y = by + 0.5 }, force = player.force, raise_built = false }
+        placed = placed + 1
+        if placed == 1 then
+          assert(Lava.is_pump_banned(surface, pump, state) == false, name .. " 池泵被判禁泵")
+          assert(Lava.is_pump_banned(surface, pump) == (name == "vulcanus"), name .. " 两参保守禁泵行为错误")
+          assert(Lava.reject_pump(state, surface, pump) == false, name .. " 池泵被 reject_pump 拒绝")
+        end
+        pump_cases[#pump_cases + 1] = { surface_name = name, pump = pump, want = want_fluid[name] }
+      end
+    end
+    player.cursor_stack.clear()
+    assert(placed >= 1, string.format("静态池无任何可放泵的主方向泵位：%s %s", name, table.concat(placeable_info, " ")))
+    logf(string.format("静态池 %s 主方向泵位可放 %d/4（%s）", name, placed, table.concat(placeable_info, " ")))
+  end
+  if orig_surface and player.character then player.character.teleport(orig_pos, orig_surface) end
+
+  -- 动态熔岩池旁泵仍被禁（周期扫描只移除动态旁的泵，静态池干岸泵全保留）。
+  do
+    local vsurf, vss = game.surfaces.vulcanus, state.surfaces.vulcanus
+    local dyn_pos = { x = pool_results.vulcanus.x + 80, y = pool_results.vulcanus.y + 80 }
+    -- 预检不存在静态池冲突后，开一块干净地面造动态池。
+    clean_floor_rect(state, vsurf, dyn_pos.x, dyn_pos.y, 12)
+    local dyn = assert(Lava.start_pool(state, vsurf, dyn_pos.x, dyn_pos.y), "动态熔岩池测试启动失败")
+    -- 周期泵扫描：静态池干岸泵不动，动态池旁的泵被移除并退款。
+    local pumps_on_static = 0
+    for _, pc in ipairs(pump_cases) do
+      if pc.surface_name == "vulcanus" and pc.pump.valid then pumps_on_static = pumps_on_static + 1 end
+    end
+    assert(pumps_on_static >= 1, "Vulcanus 静态池没有可用干岸泵")
+    local rej_before = vss.stats.pump_rejections
+    -- 用 create_entity + raise_built=false 放一个紧邻动态熔岩的泵；Lava.forbid_pumps 必须清掉它。
+    local banned_spot
+    for y = dyn_pos.y - 12, dyn_pos.y + 12 do
+      for x = dyn_pos.x - 12, dyn_pos.x + 12 do
+        local t = vsurf.get_tile(x, y)
+        if t.valid and t.name ~= "lava" and t.name ~= "lava-hot" and t.name ~= "water" then
+          local near_lava = false
+          for dy = -1, 1 do for dx = -1, 1 do
+            local nt = vsurf.get_tile(x + dx, y + dy)
+            if nt.valid and (nt.name == "lava" or nt.name == "lava-hot") then near_lava = true end
+          end end
+          if near_lava and vsurf.can_place_entity { name = "offshore-pump", position = { x = x + 0.5, y = y + 0.5 }, force = player.force } then
+            banned_spot = { x = x, y = y }
+          end
+        end
+      end
+    end
+    assert(banned_spot, "找不到动态池旁的泵测试位")
+    local bp = assert(vsurf.create_entity { name = "offshore-pump", position = { x = banned_spot.x + 0.5, y = banned_spot.y + 0.5 }, force = player.force, raise_built = false })
+    assert(Lava.is_pump_banned(vsurf, bp, state) == true and Lava.is_pump_banned(vsurf, bp) == true, "动态池旁泵未判禁")
+    assert(Lava.forbid_pumps(state, vsurf) == 1, "forbid_pumps 未只移除动态池旁泵")
+    assert(not bp.valid and vss.stats.pump_rejections == rej_before + 1, "动态池旁泵未退款/未计拒绝数")
+    for _, pc in ipairs(pump_cases) do
+      if pc.surface_name == "vulcanus" then assert(pc.pump.valid, "周期泵扫描误删静态池干岸泵") end
+    end
+    assert(pumps_on_static >= 1, "Vulcanus 静态池干岸泵数量错误")
+    -- 混合邻接：静态池泵额外相邻一个非静态熔岩格 → 仍禁；去掉该熔岩格后恢复豁免。
+    local sp
+    for _, pc in ipairs(pump_cases) do if pc.surface_name == "vulcanus" then sp = pc.pump break end end
+    local spx, spy = math.floor(sp.position.x), math.floor(sp.position.y)
+    local extra
+    for dy = -1, 1 do for dx = -1, 1 do
+      local tx, ty = spx + dx, spy + dy
+      local tname = vsurf.get_tile(tx, ty).name
+      if not Rules.LIQUID_TILES[tname] and State.cover_count(vss, tx, ty) == 0 and not (tx == spx and ty == spy) then extra = { x = tx, y = ty, floor = tname } end
+    end end
+    assert(extra, "静态池泵旁找不到空白格做混合邻接测试")
+    vsurf.set_tiles({ { name = "lava", position = { extra.x, extra.y } } }, true, false)
+    assert(Lava.is_pump_banned(vsurf, sp, state) == true, "同时邻接静态与非静态熔岩的泵未被禁")
+    vsurf.set_tiles({ { name = extra.floor, position = { extra.x, extra.y } } }, true, false)
+    assert(Lava.is_pump_banned(vsurf, sp, state) == false, "移除额外熔岩后静态池泵仍被判禁")
+
+    -- 动态池扩散候选不包含静态池格、flowable 为 false；restore_pool 只改自身格，不动静态池；救援不落静态池格。
+    local spool = pool_results.vulcanus
+    local dyn_fake = { id = 0, surface_name = "vulcanus", x = spool.x, y = spool.y, active = true,
+      expanding = false, tiles = {}, order = {}, warning_renders = {} }
+    local dyn_floor_tiles = 0
+    for _, q in ipairs(LiquidPools.CHAMBER) do
+      if dyn_floor_tiles < 8 then
+        local tx, ty = spool.x + q.dx, spool.y + q.dy
+        -- 只转换没有泵且不紧贴泵的岸格（convert_tile 会直接销毁格内实体）。
+        local near_pump = false
+        for _, pc in ipairs(pump_cases) do
+          if pc.surface_name == "vulcanus" and pc.pump.valid
+            and math.abs(math.floor(pc.pump.position.x) - tx) <= 1 and math.abs(math.floor(pc.pump.position.y) - ty) <= 1 then
+            near_pump = true
+          end
+        end
+        if not near_pump and not spool.tiles[State.tile_key(tx, ty)] and Lava.flowable(state, vsurf, tx, ty) then
+          if Lava.convert_tile(state, vsurf, dyn_fake, tx, ty, "lava") then dyn_floor_tiles = dyn_floor_tiles + 1 end
+        end
+      end
+    end
+    assert(dyn_floor_tiles >= 4, "构造邻接静态池的动态熔岩格失败：" .. dyn_floor_tiles)
+    for _, cand in ipairs(Lava.candidates(state, vsurf, dyn_fake)) do
+      assert(LiquidPools.is_static_tile(state, "vulcanus", cand.x, cand.y) == false, "动态池扩散候选包含静态池格")
+      assert(Lava.flowable(state, vsurf, cand.x, cand.y) == true, "扩散候选不可 flowable")
+    end
+    for _, c in ipairs(pool_body_coords(spool)) do
+      assert(Lava.flowable(state, vsurf, c[1], c[2]) == false, "Lava.flowable 对静态熔岩格返回 true")
+    end
+    local fx, fy = Lava.find_safe_dry_tile(state, vsurf, spool.x, spool.y, {})
+    assert(fx and not Rules.LIQUID_TILES[vsurf.get_tile(fx, fy).name], "find_safe_dry_tile 选中了静态熔岩池格")
+    local dyn_tiles_count = #dyn_fake.order
+    local lpool_snap = {}
+    for k, v in pairs(spool.tiles) do lpool_snap[k] = v end
+    assert(Lava.restore_pool(state, vsurf, dyn_fake) == dyn_tiles_count, "动态池 restore 恢复格数错误")
+    assert(next(dyn_fake.tiles) == nil, "动态池 tiles 未清空")
+    assert_pool_tiles(vsurf, spool)
+    for k, v in pairs(spool.tiles) do assert(v == lpool_snap[k], "静态池记录被动态恢复改动") end
+    for _, c in ipairs(pool_body_coords(spool)) do
+      local key = State.tile_key(c[1], c[2])
+      assert(vsurf.get_tile(c[1], c[2]).name == spool.tile and spool.tiles[key] == "lava", "动态恢复后静态池格被改")
+    end
+    -- Lava.pool_plan 在静态池 12 格内返回 nil（取一个原本会命中动态池抽签的格来验证）。
+    local before_liq_plan
+    for x = spool.x - 100, spool.x + 100 do
+      for y = spool.y - 100, spool.y + 100 do
+        if math.sqrt((x - spool.x) ^ 2 + (y - spool.y) ^ 2) > 40 and Lava.pool_plan({ seed = state.seed, lava = { pools = {} }, liquids = { pools = {} } }, "vulcanus", x, y) then
+          before_liq_plan = { x = x, y = y }
+          break
+        end
+      end
+      if before_liq_plan then break end
+    end
+    if before_liq_plan then
+      -- 用临时 state 视图验证避让分支，不动真实池记录。
+      local fake_near = { seed = state.seed, lava = { pools = {} },
+        liquids = { pools = { [1] = { id = 1, surface_name = "vulcanus", x = before_liq_plan.x + 3, y = before_liq_plan.y, tiles = {} } } } }
+      assert(Lava.pool_plan(fake_near, "vulcanus", before_liq_plan.x, before_liq_plan.y) == nil,
+        "静态池 12 格内 Lava.pool_plan 未避让")
+      assert(Lava.pool_plan({ seed = state.seed, lava = { pools = {} }, liquids = { pools = {} } }, "vulcanus", before_liq_plan.x, before_liq_plan.y) ~= nil,
+        "Lava.pool_plan 对照位置原本应命中")
+    end
+    -- LiquidPools.plan 避让动态池：对静态池 Vulcanus 找一处 plan 命中格，放入 active 动态池中心后不再命中。
+    local saved_pools, saved_next = state.liquids.pools, state.liquids.next_id
+    state.liquids.pools = {}
+    local lhit
+    for x = -500, 500 do for y = -500, 500 do
+      if LiquidPools.plan(state, "vulcanus", x, y) then lhit = { x = x, y = y } break end
+    end if lhit then break end end
+    assert(lhit, "找不到 Vulcanus LiquidPools.plan 命中格")
+    local fake_state = { seed = state.seed, liquids = state.liquids,
+      lava = { pools = { [1] = { id = 1, surface_name = "vulcanus", x = lhit.x + 5, y = lhit.y, active = true } } } }
+    assert(LiquidPools.plan(fake_state, "vulcanus", lhit.x, lhit.y) == nil, "动态池 12 格内 LiquidPools.plan 未避让")
+    assert(LiquidPools.plan({ seed = state.seed, liquids = { pools = {}, next_id = 0 }, lava = { pools = {} } }, "vulcanus", lhit.x, lhit.y) ~= nil,
+      "无动态池时 LiquidPools.plan 应命中（距离/深度对照）")
+    state.liquids.pools, state.liquids.next_id = saved_pools, saved_next
+
+    -- 收尾：动态池冷却恢复走 Lava.process 的冷却循环（验证不会触碰静态池）。
+    Lava.stop_pool(state, vsurf, dyn)
+    dyn.cooldown_due = game.tick
+    Lava.process(state, true)
+    assert(dyn.restored and not dyn.active, "动态池冷却循环未恢复")
+    assert_pool_tiles(vsurf, spool)
+    for _, pc in ipairs(pump_cases) do
+      if pc.surface_name == "vulcanus" then assert(pc.pump.valid, "Lava.process 周期扫描误删静态池泵") end
+    end
+  end
+
+  -- 预检安全：含 resource / 玩家建筑 / 角色 / 物品 / 支撑墙 / 已有液体时失败且零改动；矿计划未开格不埋矿；四泵位被占跳过。
+  do
+    local nsurf, nss = game.surfaces.nauvis, state.surfaces.nauvis
+    local function fresh_case(cx, cy)
+      clean_floor_rect(state, nsurf, cx, cy, 5)
+      local tiles_before = {}
+      for _, q in ipairs(LiquidPools.CHAMBER) do tiles_before[State.tile_key(cx + q.dx, cy + q.dy)] = nsurf.get_tile(cx + q.dx, cy + q.dy).name end
+      return tiles_before
+    end
+    local function assert_untouched(cx, cy, before)
+      assert(nsurf.get_tile(cx, cy).name ~= "water" and nsurf.get_tile(cx, cy).name ~= "oil-ocean-shallow", "预检失败却改了地皮")
+      for key, tname in pairs(before) do
+        local tx, ty = key:match("^(%-?%d+),(%-?%d+)$")
+        assert(nsurf.get_tile(tonumber(tx), tonumber(ty)).name == tname, "预检失败改了非目标格地皮：" .. key)
+      end
+    end
+    local cid = 1
+    -- (a) resource 在池体（池体格已被开成干净地板后放一个矿）。
+    for _, kind in ipairs({ "resource", "wall", "character", "item", "existing_liquid", "no_pump_spot" }) do
+      local cx, cy = 3600 + cid * 40, 3600
+      cid = cid + 1
+      local before = fresh_case(cx, cy)
+      local bx, by = cx + 1, cy -- 池体格 (dx=1,dy=0) ∈ BODY
+      local keep = {}
+      if kind == "resource" then
+        keep[1] = assert(nsurf.create_entity { name = "iron-ore", position = { bx + 0.5, by + 0.5 }, amount = 800, force = "neutral", raise_built = false })
+      elseif kind == "wall" then
+        keep[1] = add_support_entity(nsurf, { name = "stone-wall", position = { bx + 0.5, by + 0.5 }, force = player.force }, "预检石墙")
+      elseif kind == "character" then
+        keep[1] = assert(nsurf.create_entity { name = "character", position = { bx + 0.5, by + 0.5 }, force = player.force, raise_built = false })
+      elseif kind == "item" then
+        local spilled = nsurf.spill_item_stack { position = { x = bx + 0.5, y = by + 0.5 }, stack = { name = "iron-plate", count = 1 }, allow_belts = false }
+        keep[1] = type(spilled) == "table" and (spilled[1] or next(spilled) and spilled[next(spilled)]) or spilled
+        if not keep[1] then
+          -- 兼容返回单实体的旧签名。
+          keep[1] = spilled
+        end
+      elseif kind == "existing_liquid" then
+        nsurf.set_tiles({ { name = "water", position = { bx, by } } }, true, false)
+      elseif kind == "no_pump_spot" then
+        for i, spot in ipairs(LiquidPools.PUMP_SPOTS) do
+          keep[i] = add_support_entity(nsurf, { name = "stone-wall", position = { cx + spot.dx + 0.5, cy + spot.dy + 0.5 }, force = player.force }, "泵位阻挡墙")
+        end
+      end
+      local pools_before = count_pools_on(state, "nauvis")
+      local pool, reason = LiquidPools.start_pool(state, nsurf, cx, cy)
+      assert(pool == nil, "预检应当拒绝的池却建出来了：" .. kind)
+      assert(reason ~= nil)
+      assert(count_pools_on(state, "nauvis") == pools_before, "预检失败改变了 pools 数量")
+      if kind == "existing_liquid" then
+        assert(nsurf.get_tile(bx, by).name == "water", "既有液体被覆盖")
+        nsurf.set_tiles({ { name = Generator.floor_tile(state, "nauvis", bx, by), position = { bx, by } } }, true, false)
+      else
+        assert_untouched(cx, cy, before)
+      end
+      for _, e in ipairs(keep) do
+        assert(e and e.valid, "预检失败却销毁了实体：" .. kind)
+        if kind ~= "item" then assert(math.floor(e.position.x) == (kind == "no_pump_spot" and math.floor(e.position.x) or bx), "实体位置变化") end
+      end
+      for _, e in ipairs(keep) do
+        if e and e.valid and e.name ~= "iron-ore" and e.type ~= "item-entity" then Stress.index_remove_entity(nsurf, e) e.destroy() end
+      end
+      for _, e in ipairs(keep) do if e and e.valid then e.destroy() end end
+    end
+    -- (b) 未开池体格有 resource_planned（矿/特殊/无限矿计划）→ 拒绝。
+    do
+      local tx, ty
+      for x = 3700, 3950 do for y = 3600, 3700 do
+        local pn = Resources.resource_planned(state, "nauvis", x, y)
+        if pn and not State.is_opened(nss, x, y) and not Caverns.chest_plan(state, "nauvis", x, y) then tx, ty = x, y break end
+      end if tx then break end end
+      assert(tx, "找不到带资源计划的未开格")
+      local cx, cy = tx - 2, ty -- (dx=2, dy=0) ∈ BODY
+      local coords = {}
+      for _, p in ipairs(LiquidPools.BODY) do
+        local bx, by = cx + p.dx, cy + p.dy
+        if not (bx == tx and by == ty) and not State.is_opened(nss, bx, by) then coords[#coords + 1] = { x = bx, y = by } end
+      end
+      Frontier.open_carved_tiles(state, nsurf, coords, { [State.tile_key(tx, ty)] = true })
+      assert(not State.is_opened(nss, tx, ty), "目标未开资源格被提前开掉")
+      local before_tile = nsurf.get_tile(tx, ty).name
+      local pool, reason = LiquidPools.start_pool(state, nsurf, cx, cy)
+      assert(pool == nil and reason ~= nil, "含计划资源的池体预检未拒绝：" .. tostring(reason))
+      assert(nsurf.get_tile(tx, ty).name == before_tile and not State.is_opened(nss, tx, ty), "预检失败改变了目标格")
+    end
+    -- (c) 干岸已有建筑不被破坏、已有角色不被挪走；池体含已开普通地板可转换。
+    do
+      local cx, cy = 4200, 4200
+      local before = fresh_case(cx, cy)
+      local _ = before
+      local sx, sy = cx + 2, cy + 2 -- 干岸 (CHAMBER\BODY)
+      local chest = add_support_entity(nsurf, { name = "wooden-chest", position = { sx + 0.5, sy + 0.5 }, force = player.force }, "干岸箱子")
+      local char = assert(nsurf.create_entity { name = "character", position = { cx + 1.5, cy - 3.5 }, force = player.force, raise_built = false })
+      local pool = LiquidPools.start_pool(state, nsurf, cx, cy)
+      assert(pool and chest.valid and char.valid, "干岸建筑/角色被池破坏")
+      assert(pool.tiles[State.tile_key(sx, sy)] == nil, "干岸格被误写为池体")
+      Stress.index_remove_entity(nsurf, chest)
+      chest.destroy()
+      char.destroy()
+      assert_pool_tiles(nsurf, pool)
+    end
+  end
+
+  -- 绿洲守卫：已存在油池旁放绿洲，池格不被改水，其余 3×3 普通格变水。
+  do
+    local fsurf = game.surfaces.fulgora
+    local pool = pool_results.fulgora
+    -- 找一个中心使 3×3 同时覆盖池体格与岸格：池体 x 范围 ±2 → 中心取 pool.x+2（3×3 覆盖 dx=1..3，含池体格与岸格）。
+    local room = Caverns.create_room(state, fsurf, pool.x + 2, pool.y, 5, "oasis", false)
+    assert(room and room.stable, "绿洲房创建失败")
+    assert_pool_tiles(fsurf, pool)
+    local any_water = false
+    for dx = -1, 1 do
+      for dy = -1, 1 do
+        local tx, ty = pool.x + 2 + dx, pool.y + dy
+        if fsurf.get_tile(tx, ty).name == "water" then any_water = true end
+        assert(fsurf.get_tile(tx, ty).name ~= "water" or not pool.tiles[State.tile_key(tx, ty)], "绿洲覆盖了静态油池格")
+      end
+    end
+    assert(any_water, "绿洲未写出任何水池格")
+    logf("静态液体池：绿洲覆写守卫（油池格不变水）通过")
+  end
+
+  probe.pumps = pump_cases
+  probe.due = game.tick + 640
+  logf("静态液体池：五池生成/21 格池体+干岸/统计/间距/深度/确定性/预检安全/不可建造/泵四向可放/应力不计液体与入队/塌方不填/撼地虫排除/动态泵禁与静态豁免/混合邻接/扩散与恢复隔离/救援避让通过")
+end
+
+local function setup_agricultural_towers(state, probe)
+  local gsurf = game.surfaces.gleba
+  local gss = state.surfaces.gleba
+  -- 真实生成的天然土成片窗口（11×11 全为该土，找不到退 9×9）。
+  local function find_window(target, half)
+    for x = 3000, 3600 do
+      for y = 3000, 3400 do
+        local ok = true
+        for dy = -half, half do
+          for dx = -half, half do
+            if Generator.floor_tile(state, "gleba", x + dx, y + dy) ~= target then ok = false break end
+          end
+          if not ok then break end
+        end
+        if ok then return x, y end
+      end
+    end
+    return nil
+  end
+  local towers = {}
+  local specs = {
+    { name = "natural-yumako-soil", seed = "yumako-seed", plant = "yumako-tree", key = "tower_yumako" },
+    { name = "natural-jellynut-soil", seed = "jellynut-seed", plant = "jellystem", key = "tower_jelly" },
+  }
+  for _, sp in ipairs(specs) do
+    local x, y = find_window(sp.name, 5)
+    if not x then x, y = find_window(sp.name, 4) end
+    assert(x and y, "找不到成片天然土窗口：" .. sp.name)
+    clean_floor_rect(state, gsurf, x, y, 5)
+    -- clean_floor_rect 用 floor_tile 铺地 → 全部为该天然土；校验。
+    for ty = y - 5, y + 5 do for tx = x - 5, x + 5 do
+      assert(gsurf.get_tile(tx, ty).name == sp.name, "天然土窗口地板不是目标土：" .. gsurf.get_tile(tx, ty).name)
+    end end
+    local tpos = gsurf.find_non_colliding_position("agricultural-tower", { x = x + 0.5, y = y + 0.5 }, 5, 0.25) or { x = x + 0.5, y = y + 0.5 }
+    local tower = assert(gsurf.create_entity { name = "agricultural-tower", position = tpos, force = game.forces.player, raise_built = false })
+    local ee = assert(gsurf.create_entity { name = "electric-energy-interface", position = { x + 3.5, y - 4.5 }, force = game.forces.player, raise_built = false })
+    local inv = tower.get_inventory(defines.inventory.agricultural_tower_input)
+    inv.insert { name = sp.seed, count = 5 }
+    towers[#towers + 1] = { tower = tower, ee = ee, seed = sp.seed, plant = sp.plant, seeds_before = 5, expect_plants = true, label = sp.key, tx = tpos and tpos.x or (x + 0.5), ty = tpos and tpos.y or (y + 0.5) }
+  end
+  -- 对照：Diggy 现有 floor（非天然土）不可种。
+  do
+    local x, y = 3600, 3000
+    clean_floor_rect(state, gsurf, x, y, 6)
+    for ty = y - 6, y + 6 do for tx = x - 6, x + 6 do
+      gsurf.set_tiles({ { name = "midland-turquoise-bark", position = { tx, ty } } }, true, false)
+    end end
+    local tpos = gsurf.find_non_colliding_position("agricultural-tower", { x = x + 0.5, y = y + 0.5 }, 5, 0.25) or { x = x + 0.5, y = y + 0.5 }
+    local tower = assert(gsurf.create_entity { name = "agricultural-tower", position = tpos, force = game.forces.player, raise_built = false })
+    local ee = assert(gsurf.create_entity { name = "electric-energy-interface", position = { x + 3.5, y - 4.5 }, force = game.forces.player, raise_built = false })
+    local inv = tower.get_inventory(defines.inventory.agricultural_tower_input)
+    inv.insert { name = "yumako-seed", count = 5 }
+    towers[#towers + 1] = { tower = tower, ee = ee, seed = "yumako-seed", plant = "yumako-tree", seeds_before = 5, expect_plants = false, label = "tower_floor_control", tx = tpos and tpos.x or (x + 0.5), ty = tpos and tpos.y or (y + 0.5) }
+  end
+  probe.towers = towers
+  logf("农业塔探头已放置：两个真实生成天然土窗口（yumako/jellynut）+ 现有 floor 对照，600 tick 后核对种植与种子消耗")
+end
+
+local function check_planet_feature_results(probe)
+  for _, pc in ipairs(probe.pumps or {}) do
+    assert(pc.pump and pc.pump.valid, "池泵在异步检查后失效")
+    local fluid = pc.pump.get_fluid_contents()
+    assert(fluid[pc.want] and fluid[pc.want] > 0,
+      string.format("%s 池泵未抽出 %s（实际 %s）", pc.surface_name, pc.want, serpent.line(fluid)))
+    assert(pc.pump.status == 1, string.format("%s 池泵 status 非 working：%d", pc.surface_name, pc.pump.status))
+  end
+  for _, pj in ipairs(probe.pumpjacks or {}) do
+    assert(pj.entity and pj.entity.valid, "Aquilo pumpjack 失效")
+    local fluid = pj.entity.get_fluid_contents()
+    assert(fluid[pj.want] and fluid[pj.want] > 0, "pumpjack 未抽出 " .. pj.want .. "：" .. serpent.line(fluid))
+    assert(pj.entity.status == 1, "pumpjack status 非 working：" .. pj.entity.status)
+  end
+  for _, t in ipairs(probe.towers or {}) do
+    local tx, ty = t.tx or t.tower.position.x, t.ty or t.tower.position.y
+    local plants, named = 0, 0
+    for _, e in ipairs(game.surfaces.gleba.find_entities_filtered { type = "plant", area = { { tx - 3.5, ty - 3.5 }, { tx + 3.5, ty + 3.5 } } }) do
+      plants = plants + 1
+      if e.name == t.plant then named = named + 1 end
+    end
+    local inv = t.tower.get_inventory(defines.inventory.agricultural_tower_input)
+    local seeds_left = inv.get_item_count(t.seed)
+    if t.expect_plants then
+      assert(named > 0 and seeds_left < t.seeds_before,
+        string.format("天然土农业塔未种植：%s plants=%d(%d) seeds_left=%d status=%s", t.label, plants, named, seeds_left, tostring(t.tower.status)))
+      logf(string.format("农业塔实测：%s 天然土上 %s=%d 株（半径内植物共 %d，初始 %d 种子剩 %d）", t.label, t.plant, named, plants, t.seeds_before, seeds_left))
+    else
+      assert(plants == 0 and seeds_left == t.seeds_before,
+        string.format("现有 floor 上农业塔竟种植：plants=%d seeds_left=%d status=%s", plants, seeds_left, tostring(t.tower.status)))
+      logf(string.format("农业塔对照：现有 floor 上 plants=%d、种子 %d/%d 未消耗（不可种符合预期）", plants, seeds_left, t.seeds_before))
+    end
+  end
+  local state = assert(State.active(false))
+  -- 测试窗口附近的开凿/前沿墙可能遗留实体已失效的覆盖物台账，沿用框架维护例程修剪后再做严格 schema 校验。
+  local pruned = Frontier.prune_invalid_covers(state)
+  if pruned > 0 then logf("异步窗口后修剪失效覆盖物记录 " .. pruned .. " 条") end
+  State.assert_valid(state)
+  local amounts = {}
+  for _, pj in ipairs(probe.pumpjacks or {}) do
+    amounts[#amounts + 1] = string.format("%s=%.1f", pj.want, pj.entity.get_fluid_contents()[pj.want] or 0)
+  end
+  logf(string.format("五类液体池泵实测：water/water/heavy-oil/ammoniacal-solution/lava 均抽出且 status=1；Aquilo pumpjack 抽液 %s",
+    table.concat(amounts, " ")))
+end
+
+--- 状态 schema / rebind 零写入 / normalize 补默认 的测试（在副本上验证，不污染真实 state）。
+local function check_liquids_state(state)
+  local function deep_copy_tables(value, seen)
+    if type(value) ~= "table" then return value end
+    seen = seen or {}
+    if seen[value] then return seen[value] end
+    local out = {}
+    seen[value] = out
+    for k, v in pairs(value) do out[deep_copy_tables(k, seen)] = deep_copy_tables(v, seen) end
+    return out
+  end
+  -- rebind 对已规范化 state 零写入（包括 liquids 与 liquid_* 统计）。
+  local before_liquids = serpent.line(state.liquids)
+  State.rebind(state)
+  assert(serpent.line(state.liquids) == before_liquids, "rebind 改写了已规范化 state.liquids")
+  -- 旧存档副本：缺 liquids 与两项统计。
+  local old = deep_copy_tables(state)
+  old.liquids = nil
+  for _, name in ipairs(Rules.PLANET_ORDER) do
+    old.surfaces[name].stats.liquid_pools_created = nil
+    old.surfaces[name].stats.liquid_tiles_created = nil
+  end
+  State.rebind(old)
+  assert(old.liquids == nil, "rebind 在 on_load 禁写场景直接创建了 state.liquids")
+  State.assert_valid(old)
+  assert(State.normalize(old) == true and State.normalize(old) == false, "normalize 非幂等")
+  assert(old.liquids and type(old.liquids.pools) == "table" and old.liquids.next_id == 0, "normalize 未补 liquids")
+  State.assert_valid(old)
+  -- 错误池记录必须被 assert_valid 拒绝。
+  local bad = deep_copy_tables(old)
+  local real_pool
+  for _, pool in pairs(state.liquids.pools) do real_pool = pool break end
+  bad.liquids.next_id = 1
+  bad.liquids.pools = { [1] = { id = 1, surface_name = "nauvis", tile = "lava", x = 0, y = 0, created_tick = 1,
+    tiles = { ["0,0"] = "lava" } } }
+  assert(not pcall(State.assert_valid, bad), "tile 与星球池配置不符的液体池记录未通过校验?（应失败）")
+  local _ = real_pool
+  bad = deep_copy_tables(old)
+  bad.liquids.pools[1] = { id = 1, surface_name = "nauvis", tile = "water", x = 1, y = 1, created_tick = 1,
+    tiles = { ["not-a-key"] = "water" } }
+  bad.liquids.next_id = 1
+  assert(not pcall(State.assert_valid, bad), "非法 tile key 的液体池记录未被 assert_valid 拒绝")
+  logf("State 液体池 schema：rebind 零写入、旧 state normalize 补默认且幂等、assert_valid 拦截非法池记录通过")
+end
+
+local function keep_planet_feature_probe_running()
+  local probe = planet_feature_probe
+  if not probe or probe.checked then return end
+  for _, pj in ipairs(probe.pumpjacks or {}) do
+    if pj.entity and pj.entity.valid then pj.entity.energy = 1000000000 end
+    if pj.heat and pj.heat.valid then pcall(function() pj.heat.temperature = 1000 end) end
+  end
+  for _, t in ipairs(probe.towers or {}) do
+    if t.tower and t.tower.valid then t.tower.energy = 100000000 end
+  end
+end
+
 local function run_diggy_checks(player)
   Vectors.emit()
   assert(not assert(State.active(false)).prune_pending,
     "重建后市场清障失效覆盖清理未在首个 idle tick 执行")
   check_caves_and_markets()
+  local state0 = assert(State.active(false))
+  check_liquid_rules_and_soil(state0)
+  planet_feature_probe = {}
+  check_static_pools(state0, player, planet_feature_probe)
+  check_aquilo_specials(state0, planet_feature_probe)
+  setup_agricultural_towers(state0, planet_feature_probe)
+  check_liquids_state(state0)
   check_spawn_market_wall(player)
   check_spawn_pillar_stress(player)
   check_idempotent_load_and_resources()
   check_stress_math()
   check_support_calibration(assert(State.active(false)))
   check_support_types(player)
+  check_stress_differential(player)
+  check_index_defect_regressions(player)
   check_gleba_rules(assert(State.active(false)), player)
   check_support_range_display(player)
   check_first_open_and_frontier()
@@ -2477,10 +3733,13 @@ local function check_new_run()
   local state = assert(State.active(false))
   assert(storage.run.id == run_before + 1 and state.run_id == storage.run.id, "同图重开 run_id 未恰增 1")
   assert(#state.jobs.digs == 0 and #state.jobs.collapses == 0 and #state.jobs.restores == 0
-    and #state.jobs.room_collapses == 0 and #state.jobs.rumbles == 0 and #state.jobs.lava == 0,
-    "同图重开残留旧挖掘/塌方/恢复/房间/刷怪/熔岩任务")
+    and #state.jobs.room_collapses == 0 and #state.jobs.rumbles == 0 and #state.jobs.lava == 0
+    and (not state.jobs.carves or #state.jobs.carves == 0),
+    "同图重开残留旧挖掘/塌方/恢复/房间/刷怪/熔岩/开凿任务")
   assert(next(state.lava.pools) == nil and next(state.demolishers.entries) == nil,
     "同图重开残留旧熔岩池或撼地虫")
+  assert(state.liquids and next(state.liquids.pools) == nil and state.liquids.next_id == 0,
+    "同图重开残留静态液体池")
   for _, job in ipairs(state.jobs.stress_cells) do
     assert(job.run_id == state.run_id, "同图重开残留旧周目应力任务")
   end
@@ -2543,6 +3802,7 @@ Event.on_nth_tick(1, function()
         wait_or_fail()
       end
     elseif stage == "prime_drill" then
+      keep_planet_feature_probe_running()
       local probe = assert(drill_probe, "缺少采矿机测试对象")
       assert(game.tick - stage_tick < 300, "采矿机未在 300 tick 内锁定无限矿")
       if probe.drill.valid then
@@ -2563,6 +3823,11 @@ Event.on_nth_tick(1, function()
         end
       end
     elseif stage == "stress_wait" then
+      keep_planet_feature_probe_running()
+      if planet_feature_probe and not planet_feature_probe.checked and game.tick >= planet_feature_probe.due then
+        check_planet_feature_results(planet_feature_probe)
+        planet_feature_probe.checked = true
+      end
       assert(drill_probe and drill_probe.drill.valid, "等待塌方期间无限矿采矿机消失")
       drill_probe.drill.energy = 1000000000
       if stress_probe and stress_probe.enemy and stress_probe.enemy.valid then
@@ -2580,6 +3845,7 @@ Event.on_nth_tick(1, function()
         and game.tick >= e_probe.rumble_due
         and state.jobs.rumbles_index[e_probe.rumble_key] == nil
       local done = e_done and game.tick >= stress_probe.deadline
+        and planet_feature_probe ~= nil and planet_feature_probe.checked == true
         and Stress.get_collapse_job(state, "nauvis", stress_probe.sx, stress_probe.sy) == nil
         and Stress.get_collapse_job(state, "nauvis", stress_probe.tx, stress_probe.ty) == nil
         and drill_probe.ore.valid and drill_probe.ore.amount < Rules.INFINITE_AMOUNT

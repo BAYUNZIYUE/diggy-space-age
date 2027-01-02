@@ -9,6 +9,7 @@ local Stress = require("maps.diggy.stress")
 local Caverns = require("maps.diggy.caverns")
 local Threats = require("maps.diggy.threats")
 local Lava = require("maps.diggy.lava")
+local LiquidPools = require("maps.diggy.liquid_pools")
 local Demolishers = require("maps.diggy.demolishers")
 local Victory = require("maps.diggy.victory")
 local SupportRange = require("maps.diggy.support_range")
@@ -19,6 +20,8 @@ local Reload = require("maps.diggy.reload_check")
 Frontier.add_first_open_hook(Caverns.on_first_open)
 Frontier.add_first_open_hook(Threats.on_first_open)
 Frontier.add_first_open_hook(Lava.on_first_open)
+-- 静态液体池在动态熔岩池之后：同格同时命中时动态池先生成，静态池预检见熔岩后放弃。
+Frontier.add_first_open_hook(LiquidPools.on_first_open)
 Frontier.add_first_open_hook(Demolishers.on_first_open)
 
 local Main = {}
@@ -97,11 +100,14 @@ Event.on_nth_tick(1, function()
   Reload.before_main_tick()
   local state = State.active(false)
   if not state then return end
+  -- 旧存档缺失的 state.liquids/liquid_* 统计在此（允许写 storage 的 tick 时机）补齐；已规范化时零写入。
+  if state.liquids == nil then State.normalize(state) end
   if state.prune_pending then
     Frontier.prune_invalid_covers(state)
     state.prune_pending = false
   end
   Frontier.process_restores()
+  Frontier.process_carves(Rules.CARVE_BUDGET)
   Frontier.process(Rules.DIG_BUDGET)
   Stress.process()
   Caverns.process()

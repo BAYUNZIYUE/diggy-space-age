@@ -7,10 +7,8 @@ local Frontier = require("maps.diggy.frontier")
 
 local Demolishers = {}
 local C = Rules.DEMOLISHER
-local LIQUID = {
-  water = true, deepwater = true, lava = true, ["lava-hot"] = true,
-  ["oil-ocean-shallow"] = true, ["ammoniacal-ocean"] = true, ["wetland-green-slime"] = true,
-}
+-- 液体地皮不可通行、不计开放面积（统一集合：水/湿地/油海/氨海/熔岩，含静态熔岩取液池）。
+local LIQUID = Rules.LIQUID_TILES
 
 local function depth(x, y) return math.sqrt(x * x + y * y) end
 local function key_of(x, y) return State.tile_key(x, y) end

@@ -1,19 +1,18 @@
 -- Diggy：§2.8 Vulcanus 有限熔岩池、预警、有界扩散、冷却逆序恢复与熔岩泵禁令。
+-- 动态熔岩池（本模块 state.lava.pools）会扩散并冷却恢复，不是资源：与其相邻的 offshore-pump 一律拒绝/退款。
+-- 静态熔岩取液池（LiquidPools，state.liquids.pools）永久可抽：仅当泵相邻的 lava/lava-hot 格全部属于静态池时豁免。
 local Event = require("utils.event")
 local Safety = require("nuclear_safety")
 local Rules = require("maps.diggy.rules")
 local Hash = require("maps.diggy.hash")
 local State = require("maps.diggy.state")
 local Stress = require("maps.diggy.stress")
+local LiquidPools = require("maps.diggy.liquid_pools")
 
 local Lava = {}
 local C = Rules.LAVA
-local LIQUID_TILES = {
-  water = true, deepwater = true, ["deepwater-green"] = true,
-  ["oil-ocean-shallow"] = true, ["oil-ocean-deep"] = true,
-  ["ammoniacal-ocean"] = true, ["ammoniacal-ocean-2"] = true, ["wetland-green-slime"] = true,
-  lava = true, ["lava-hot"] = true,
-}
+-- 统一液体地皮集合：动态熔岩不流入任何液体格（含四星静态池与静态熔岩池），救援不落液体格。
+local LIQUID_TILES = Rules.LIQUID_TILES
 
 local function depth(x, y) return math.sqrt(x * x + y * y) end
 local function key_of(x, y) return State.tile_key(x, y) end
@@ -28,11 +27,14 @@ local function active_pool_near(state, x, y, radius)
   end
   return nil
 end
+Lava.active_pool_near = active_pool_near
 
 function Lava.pool_plan(state, surface_name, x, y)
   if surface_name ~= "vulcanus" or depth(x, y) < C.POOL_MIN_DEPTH then return nil end
   if Hash.unit(state.seed, surface_name, x, y, "lava-pool-chance") >= C.POOL_CHANCE then return nil end
   if active_pool_near(state, x, y, 12) then return nil end
+  -- 动态池不在静态熔岩取液池 12 格内生成（双向互斥的另一侧在 LiquidPools.plan）。
+  if LiquidPools.pool_near(state, surface_name, x, y, Rules.LIQUID_POOL.LAVA_CLEARANCE) then return nil end
   return { x = x, y = y }
 end
 
@@ -57,6 +59,7 @@ local function flowable(state, surface, x, y)
   end
   return true
 end
+Lava.flowable = flowable
 
 local function find_safe_dry_tile(state, surface, cx, cy, target_keys)
   local ss = state.surfaces[surface.name]
@@ -77,6 +80,7 @@ local function find_safe_dry_tile(state, surface, cx, cy, target_keys)
     end
   end
 end
+Lava.find_safe_dry_tile = find_safe_dry_tile
 
 --- 遍历所有玩家角色（含离线未连接但角色仍有效者），而不是仅 connected_players。
 --- players 参数仅供测试注入离线/多角色列表，生产默认使用 game.players。
@@ -134,6 +138,10 @@ local function convert_tile(state, surface, pool, x, y, tile_name)
         if entity.temperature > 900 then pool.cooled_reactors = (pool.cooled_reactors or 0) + 1 end
         Safety.cool(entity)
       end
+      -- entity.destroy() 默认不 raise；先显式撤销支撑索引并按支撑半径入队，
+      -- 避免熔岩吞没核反应堆等支撑物后索引永久残留。
+      Stress.index_remove_entity(surface, entity)
+      Stress.invalidate_entity(entity)
       entity.destroy()
     end
   end
@@ -337,19 +345,27 @@ function Lava.restore_pool(state, surface, pool)
   return tiles_restored
 end
 
-local function adjacent_to_lava(surface, position)
+--- 泵中心 3×3 内相邻的 lava/lava-hot 格里，只要有一格不属于静态熔岩取液池（即动态熔岩）就视为违禁；
+--- 只有相邻熔岩格全部属于 state.liquids.pools 记录的静态池时才豁免。state 缺省时 is_static_tile 恒为 false，
+--- 等价于旧的「相邻任意熔岩即禁」保守行为。
+local function adjacent_to_lava(surface, position, state)
   local tx, ty = math.floor(position.x), math.floor(position.y)
   for dy = -1, 1 do
     for dx = -1, 1 do
       local tile = surface.get_tile(tx + dx, ty + dy)
-      if tile.valid and (tile.name == "lava" or tile.name == "lava-hot") then return true end
+      if tile.valid and (tile.name == "lava" or tile.name == "lava-hot")
+        and not LiquidPools.is_static_tile(state, surface.name, tx + dx, ty + dy) then
+        return true
+      end
     end
   end
   return false
 end
+Lava.adjacent_to_lava = adjacent_to_lava
 
-function Lava.is_pump_banned(surface, entity)
-  return entity and entity.valid and entity.name == "offshore-pump" and adjacent_to_lava(surface, entity.position)
+--- state 可选：传入时静态熔岩取液池干岸的泵不算违禁；缺省按旧逻辑保守禁泵。
+function Lava.is_pump_banned(surface, entity, state)
+  return entity and entity.valid and entity.name == "offshore-pump" and adjacent_to_lava(surface, entity.position, state)
 end
 
 local function refund_pump(surface, entity, player, robot)
@@ -370,17 +386,18 @@ local function refund_pump(surface, entity, player, robot)
 end
 
 function Lava.reject_pump(state, surface, entity, player, robot)
-  if not state or not Lava.is_pump_banned(surface, entity) then return false end
+  if not state or not Lava.is_pump_banned(surface, entity, state) then return false end
   refund_pump(surface, entity, player, robot)
-  state.surfaces[surface.name].stats.pump_rejections =
-    state.surfaces[surface.name].stats.pump_rejections + 1
+  -- 非 Diggy 表面（平台等）没有表面状态：仍拒绝退款，只是不计统计。
+  local ss = state.surfaces and state.surfaces[surface.name]
+  if ss and ss.stats then ss.stats.pump_rejections = ss.stats.pump_rejections + 1 end
   return true
 end
 
 function Lava.forbid_pumps(state, surface)
   local removed = 0
   for _, pump in ipairs(surface.find_entities_filtered { name = "offshore-pump" }) do
-    if Lava.is_pump_banned(surface, pump) then
+    if Lava.is_pump_banned(surface, pump, state) then
       if Lava.reject_pump(state, surface, pump) then removed = removed + 1 end
     end
   end
